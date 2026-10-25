@@ -9,6 +9,7 @@ license = "LGPL-2.1-or-later"
 [dependencies]
 bytes = "1"
 plist.workspace = true
+plist-macros.workspace = true
 reqwest = { workspace = true, features = ["form"] }
 sha1.workspace = true
 thiserror.workspace = true

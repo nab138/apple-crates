@@ -1,23 +1,18 @@
 use plist::{Dictionary, Value};
+use plist_macros::dict;
 use reqwest::Client;
-use rsa::{
-    Pkcs1v15Sign, RsaPrivateKey, RsaPublicKey,
-    pkcs8::{DecodePublicKey, EncodePublicKey},
-    rand_core::OsRng,
-};
+use rsa::pkcs8::{DecodePublicKey, EncodePublicKey};
+use rsa::rand_core::OsRng;
+use rsa::{Pkcs1v15Sign, RsaPrivateKey, RsaPublicKey};
 use sha1::{Digest, Sha1};
 use thiserror::Error;
 use uuid::Uuid;
-use x509_cert::{
-    Certificate,
-    der::{
-        Decode, DecodePem, Encode, EncodePem,
-        asn1::{Any, BitString},
-        pem::LineEnding,
-    },
-    request::{CertReq, CertReqInfo},
-    spki::{AlgorithmIdentifierOwned, ObjectIdentifier, SubjectPublicKeyInfoOwned},
-};
+use x509_cert::Certificate;
+use x509_cert::der::asn1::{Any, BitString};
+use x509_cert::der::pem::LineEnding;
+use x509_cert::der::{Decode, DecodePem, Encode, EncodePem};
+use x509_cert::request::{CertReq, CertReqInfo};
+use x509_cert::spki::{AlgorithmIdentifierOwned, ObjectIdentifier, SubjectPublicKeyInfoOwned};
 
 #[derive(Debug, Error)]
 pub enum IdentityError {
@@ -53,13 +48,13 @@ pub enum ActivationError<E> {
 
 /// Fields placed in Apple's activation-info plist, excluding the generated CSR
 /// and activation nonce. `device_class` also selects the activation endpoint.
-pub struct ActivationDevice<'a> {
-    pub device_class: &'a str,
-    pub product_type: &'a str,
-    pub product_version: &'a str,
-    pub build_version: &'a str,
-    pub serial_number: &'a str,
-    pub unique_device_id: &'a str,
+pub struct ActivationDevice<'lt> {
+    pub device_class: &'lt str,
+    pub product_type: &'lt str,
+    pub product_version: &'lt str,
+    pub build_version: &'lt str,
+    pub serial_number: &'lt str,
+    pub unique_device_id: &'lt str,
 }
 
 /// The matching pair sent as FairPlaySignature and FairPlayCertChain.
@@ -89,17 +84,22 @@ impl PushIdentity {
     /// Imports a DER device certificate and checks that it matches the key.
     pub fn new(certificate: Vec<u8>, private_key: RsaPrivateKey) -> Result<Self, IdentityError> {
         private_key.validate()?;
-        let parsed = Certificate::from_der(&certificate)?;
-        let public = RsaPublicKey::from_public_key_der(
-            &parsed.tbs_certificate.subject_public_key_info.to_der()?,
+
+        let public_key = RsaPublicKey::from_public_key_der(
+            &Certificate::from_der(&certificate)?
+                .tbs_certificate
+                .subject_public_key_info
+                .to_der()?,
         )?;
-        if public != private_key.to_public_key() {
-            return Err(IdentityError::KeyMismatch);
+
+        if public_key != private_key.to_public_key() {
+            Err(IdentityError::KeyMismatch)
+        } else {
+            Ok(PushIdentity {
+                certificate,
+                private_key,
+            })
         }
-        Ok(Self {
-            certificate,
-            private_key,
-        })
     }
 
     pub fn certificate(&self) -> &[u8] {
@@ -129,6 +129,59 @@ pub async fn activate<S: ActivationSigner>(
     signer: &S,
 ) -> Result<PushIdentity, ActivationError<S::Error>> {
     let private_key = RsaPrivateKey::new(&mut OsRng, 1024)?;
+
+    let activation_info = dict! {
+        "DeviceClass": device.device_class,
+        "ProductType": device.product_type,
+        "ProductVersion": device.product_version,
+        "BuildVersion": device.build_version,
+        "SerialNumber": device.serial_number,
+        "UniqueDeviceID": device.unique_device_id,
+        "ActivationState": "Unactivated",
+        "ActivationRandomness": Uuid::new_v4().to_string().to_uppercase(),
+        "DeviceCertRequest": Value::Data(certificate_request(&private_key)?.into_bytes()),
+    };
+
+    let mut activation_info_xml = Vec::new();
+    plist::to_writer_xml(&mut activation_info_xml, &activation_info)?;
+    let signed = signer
+        .sign(&activation_info_xml)
+        .map_err(ActivationError::Signing)?;
+
+    let activation_request = dict! {
+        "ActivationInfoComplete": true,
+        "ActivationInfoXML": Value::Data(activation_info_xml),
+        "FairPlaySignature": Value::Data(signed.signature),
+        "FairPlayCertChain": Value::Data(signed.certificate_chain),
+    };
+
+    let mut activation_request_xml = Vec::new();
+    plist::to_writer_xml(&mut activation_request_xml, &activation_request)?;
+
+    let response = client
+        .post("https://albert.apple.com/WebObjects/ALUnbrick.woa/wa/deviceActivation")
+        .query(&[("device", device.device_class)])
+        .form(&[(
+            "activation-info",
+            String::from_utf8_lossy(&activation_request_xml).as_ref(),
+        )])
+        .send()
+        .await?
+        .error_for_status()?
+        .bytes()
+        .await?;
+
+    let certificate = device_certificate(&response)
+        .ok_or_else(|| ActivationError::InvalidResponse(response.to_vec()))?;
+
+    Ok(PushIdentity::new(
+        Certificate::from_pem(certificate)?.to_der()?,
+        private_key,
+    )?)
+}
+
+/// A PEM certificate signing request for the device key, signed with RSA/SHA-1.
+fn certificate_request<E>(private_key: &RsaPrivateKey) -> Result<String, ActivationError<E>> {
     let info = CertReqInfo {
         version: Default::default(),
         subject: "CN=Client Push Certificate".parse()?,
@@ -137,74 +190,36 @@ pub async fn activate<S: ActivationSigner>(
         )?,
         attributes: Default::default(),
     };
-    let signature = sign_sha1(&private_key, &info.to_der()?)?;
-    let csr = CertReq {
+
+    let signature = sign_sha1(private_key, &info.to_der()?)?;
+    let request = CertReq {
         info,
         algorithm: AlgorithmIdentifierOwned {
+            // sha1WithRSAEncryption
             oid: ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.5"),
             parameters: Some(Any::null()),
         },
         signature: BitString::from_bytes(&signature)?,
-    }
-    .to_pem(LineEnding::LF)?;
-
-    let mut info = Dictionary::new();
-    for (name, value) in [
-        ("DeviceClass", device.device_class),
-        ("ProductType", device.product_type),
-        ("ProductVersion", device.product_version),
-        ("BuildVersion", device.build_version),
-        ("SerialNumber", device.serial_number),
-        ("UniqueDeviceID", device.unique_device_id),
-        ("ActivationState", "Unactivated"),
-    ] {
-        info.insert(name.into(), value.into());
-    }
-    info.insert(
-        "ActivationRandomness".into(),
-        Uuid::new_v4().to_string().to_uppercase().into(),
-    );
-    info.insert("DeviceCertRequest".into(), Value::Data(csr.into_bytes()));
-    let mut xml = Vec::new();
-    plist::to_writer_xml(&mut xml, &info)?;
-    let signed = signer.sign(&xml).map_err(ActivationError::Signing)?;
-    let envelope = Dictionary::from_iter([
-        ("ActivationInfoComplete", Value::Boolean(true)),
-        ("ActivationInfoXML", Value::Data(xml)),
-        ("FairPlaySignature", Value::Data(signed.signature)),
-        ("FairPlayCertChain", Value::Data(signed.certificate_chain)),
-    ]);
-    let mut body = Vec::new();
-    plist::to_writer_xml(&mut body, &envelope)?;
-    let response = client
-        .post("https://albert.apple.com/WebObjects/ALUnbrick.woa/wa/deviceActivation")
-        .query(&[("device", device.device_class)])
-        .form(&[("activation-info", String::from_utf8_lossy(&body).as_ref())])
-        .send()
-        .await?
-        .error_for_status()?
-        .bytes()
-        .await?;
-    // The Windows endpoint wraps the response plist in an HTML Protocol element.
-    let text = String::from_utf8_lossy(&response);
-    let payload = match text.split_once("<Protocol>") {
-        Some((_, rest)) => rest
-            .split_once("</Protocol>")
-            .map(|(plist, _)| plist)
-            .ok_or_else(|| ActivationError::InvalidResponse(response.to_vec()))?,
-        None => &text,
     };
-    let parsed: Value = plist::from_bytes(payload.as_bytes())
-        .map_err(|_| ActivationError::InvalidResponse(response.to_vec()))?;
-    let certificate = parsed
-        .as_dictionary()
-        .and_then(|d| d.get("device-activation"))
-        .and_then(Value::as_dictionary)
-        .and_then(|d| d.get("activation-record"))
-        .and_then(Value::as_dictionary)
-        .and_then(|d| d.get("DeviceCertificate"))
-        .and_then(Value::as_data)
-        .ok_or_else(|| ActivationError::InvalidResponse(response.to_vec()))?;
-    let certificate = Certificate::from_pem(certificate)?.to_der()?;
-    Ok(PushIdentity::new(certificate, private_key)?)
+
+    Ok(request.to_pem(LineEnding::LF)?)
+}
+
+/// The PEM device certificate of an activation response.
+fn device_certificate(response: &[u8]) -> Option<Vec<u8>> {
+    // The Windows endpoint wraps the response plist in an HTML Protocol element.
+    let response = String::from_utf8_lossy(response);
+    let response = match response.split_once("<Protocol>") {
+        Some((_, rest)) => rest.split_once("</Protocol>")?.0,
+        None => &response,
+    };
+
+    let mut response: Dictionary = plist::from_bytes(response.as_bytes()).ok()?;
+    response
+        .remove("device-activation")?
+        .into_dictionary()?
+        .remove("activation-record")?
+        .into_dictionary()?
+        .remove("DeviceCertificate")?
+        .into_data()
 }

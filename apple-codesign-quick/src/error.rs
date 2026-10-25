@@ -1,71 +1,60 @@
-use std::path::PathBuf;
+use std::fmt::Display;
+use std::io;
+use std::path::{Path, PathBuf};
+use thiserror::Error;
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Error)]
 pub enum CodeSignError {
-    #[error("I/O error for {path}: {source}")]
-    Io {
-        path: PathBuf,
-        #[source]
-        source: std::io::Error,
-    },
-
-    #[error("plist error: {0}")]
+    #[error("I/O error on {path}: {source}")]
+    Io { path: PathBuf, source: io::Error },
+    #[error("Invalid property list: {0}")]
     Plist(#[from] plist::Error),
-
-    #[error("bundle is missing Info.plist: {0}")]
+    #[error("The bundle has no Info.plist: {0}")]
     MissingInfoPlist(PathBuf),
-
-    #[error("Info.plist is missing string key {0}")]
+    #[error("Info.plist has no {0} string")]
     MissingInfoString(&'static str),
-
-    #[error("invalid UTF-8 path inside bundle: {0}")]
+    #[error("Invalid path in the bundle: {0}")]
     InvalidBundlePath(PathBuf),
-
-    #[error("argument error: {0}")]
+    #[error("Invalid argument: {0}")]
     Argument(String),
-
-    #[error("Mach-O error in {path}: {message}")]
+    #[error("Invalid Mach-O {path}: {message}")]
     MachO { path: PathBuf, message: String },
-
     #[error(
-        "Mach-O in {path} has no safe header padding for a new LC_CODE_SIGNATURE load command; requested signature reservation is {signature_len} bytes"
+        "Cannot add a code signature to {path}: there is no header padding left for LC_CODE_SIGNATURE ({signature_len} byte signature)"
     )]
     NeedsCodeSignatureAllocation { path: PathBuf, signature_len: usize },
-
-    #[error("unsupported entitlement value for key {0}")]
+    #[error("Unsupported entitlement value: {0}")]
     UnsupportedEntitlement(String),
-
-    #[error("CMS signing error: {0}")]
+    #[error("CMS signing failed: {0}")]
     Cms(String),
-
-    #[error("provisioning profile error: {0}")]
+    #[error("Invalid provisioning profile: {0}")]
     ProvisioningProfile(String),
-
-    #[error("CMS signature blob is {actual} bytes, exceeding the {reserved} byte reservation")]
+    #[error("The CMS signature is {actual} bytes, exceeding the {reserved} byte reservation")]
     SignatureTooLarge { actual: usize, reserved: usize },
 }
 
 impl CodeSignError {
-    pub(crate) fn io(path: impl Into<PathBuf>, source: std::io::Error) -> Self {
-        Self::Io {
-            path: path.into(),
+    /// For `map_err`: an I/O error on `path`.
+    pub(crate) fn io(path: &Path) -> impl FnOnce(io::Error) -> CodeSignError + '_ {
+        move |source| CodeSignError::Io {
+            path: path.to_path_buf(),
             source,
         }
     }
 
-    pub(crate) fn macho(path: impl Into<PathBuf>, message: impl Into<String>) -> Self {
-        Self::MachO {
-            path: path.into(),
+    pub(crate) fn macho(path: &Path, message: impl Into<String>) -> Self {
+        CodeSignError::MachO {
+            path: path.to_path_buf(),
             message: message.into(),
         }
     }
 
-    pub(crate) fn cms(message: impl Into<String>) -> Self {
-        Self::Cms(message.into())
+    pub(crate) fn cms(error: impl Display) -> Self {
+        CodeSignError::Cms(error.to_string())
     }
 
-    pub(crate) fn provisioning_profile(message: impl Into<String>) -> Self {
-        Self::ProvisioningProfile(message.into())
+    pub(crate) fn provisioning_profile(error: impl Display) -> Self {
+        CodeSignError::ProvisioningProfile(error.to_string())
     }
 }
 

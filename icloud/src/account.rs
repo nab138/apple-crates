@@ -14,7 +14,7 @@ pub struct PasswordEquivalentToken(String);
 
 impl From<String> for PasswordEquivalentToken {
     fn from(value: String) -> Self {
-        Self(value)
+        PasswordEquivalentToken(value)
     }
 }
 
@@ -31,9 +31,15 @@ impl AppToken for PasswordEquivalentToken {
 /// Numeric account ID returned by iCloud, distinct from GrandSlam's alternate ID.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
-pub struct Dsid(String);
+pub struct DSID(String);
 
-impl AsRef<str> for Dsid {
+impl From<String> for DSID {
+    fn from(value: String) -> Self {
+        DSID(value)
+    }
+}
+
+impl AsRef<str> for DSID {
     fn as_ref(&self) -> &str {
         &self.0
     }
@@ -43,13 +49,25 @@ impl AsRef<str> for Dsid {
 #[serde(transparent)]
 pub struct MmeAuthToken(String);
 
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct CloudKitToken(String);
+impl From<String> for MmeAuthToken {
+    fn from(value: String) -> Self {
+        MmeAuthToken(value)
+    }
+}
 
 impl AsRef<str> for MmeAuthToken {
     fn as_ref(&self) -> &str {
         &self.0
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct CloudKitToken(String);
+
+impl From<String> for CloudKitToken {
+    fn from(value: String) -> Self {
+        CloudKitToken(value)
     }
 }
 
@@ -61,23 +79,21 @@ impl AsRef<str> for CloudKitToken {
 
 /// iCloud's service data. Extract only the credentials needed by each service.
 /// Deliberately has no Debug implementation: the dictionary contains credentials.
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct AccountSettings(Dictionary);
 
 impl AccountSettings {
-    pub fn dsid(&self) -> Option<Dsid> {
-        let value = self.account_info()?.get("dsPrsID")?;
-        let dsid = match value {
-            Value::String(value)
-                if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) =>
+    pub fn ds_id(&self) -> Option<DSID> {
+        match self.account_info()?.get("dsPrsID")? {
+            Value::String(ds_id)
+                if !ds_id.is_empty() && ds_id.bytes().all(|byte| byte.is_ascii_digit()) =>
             {
-                value.clone()
+                Some(DSID(ds_id.clone()))
             }
-            Value::Integer(value) => value.as_unsigned()?.to_string(),
-            _ => return None,
-        };
-        Some(Dsid(dsid))
+            Value::Integer(ds_id) => Some(DSID(ds_id.as_unsigned()?.to_string())),
+            _ => None,
+        }
     }
 
     pub fn account_info(&self) -> Option<&Dictionary> {
@@ -85,11 +101,11 @@ impl AccountSettings {
     }
 
     pub fn mme_token(&self) -> Option<MmeAuthToken> {
-        Some(MmeAuthToken(self.token("mmeAuthToken")?.to_owned()))
+        self.token("mmeAuthToken").map(MmeAuthToken::from)
     }
 
     pub fn cloudkit_token(&self) -> Option<CloudKitToken> {
-        Some(CloudKitToken(self.token("cloudKitToken")?.to_owned()))
+        self.token("cloudKitToken").map(CloudKitToken::from)
     }
 
     pub fn service(&self, dataclass: &str) -> Option<&Dictionary> {
@@ -102,13 +118,14 @@ impl AccountSettings {
         services.get(dataclass)?.as_dictionary()
     }
 
-    fn token(&self, name: &str) -> Option<&str> {
+    fn token(&self, name: &str) -> Option<String> {
         self.0
             .get("tokens")?
             .as_dictionary()?
             .get(name)?
             .as_string()
             .filter(|value| !value.is_empty())
+            .map(String::from)
     }
 }
 
@@ -151,6 +168,7 @@ pub fn login_request_builder(
             "timezone": timezone,
         },
     };
+
     Ok(session
         .anisette_request_builder(
             Method::POST,
@@ -171,36 +189,36 @@ pub async fn login(request: RequestBuilder) -> Result<AccountSettings, LoginErro
 
 pub fn parse_login_response(response: &[u8]) -> Result<AccountSettings, LoginError> {
     let mut response: Dictionary = plist::from_bytes(response)?;
-    if let Some(error) = response.get("localizedError").and_then(Value::as_string) {
-        return Err(LoginError::Rejected(error.to_owned()));
-    }
-    let status = response
-        .get("status")
-        .and_then(Value::as_signed_integer)
-        .ok_or(LoginError::InvalidResponse("status"))?;
-    if status != 0 {
-        return Err(LoginError::Status(status));
-    }
-    let mut delegates = response
+
+    match (
+        response.get("localizedError").and_then(Value::as_string),
+        response.get("status").and_then(Value::as_signed_integer),
+    ) {
+        (Some(error), _) => Err(LoginError::Rejected(error.to_string())),
+        (None, Some(0)) => Ok(()),
+        (None, Some(status)) => Err(LoginError::Status(status)),
+        (None, None) => Err(LoginError::InvalidResponse("status")),
+    }?;
+
+    let mut delegate = response
         .remove("delegates")
         .and_then(Value::into_dictionary)
-        .ok_or(LoginError::InvalidResponse("delegates"))?;
-    let mut delegate = delegates
+        .ok_or(LoginError::InvalidResponse("delegates"))?
         .remove("com.apple.mobileme")
         .and_then(Value::into_dictionary)
         .ok_or(LoginError::InvalidResponse("MobileMe delegate"))?;
-    let status = delegate
-        .get("status")
-        .and_then(Value::as_signed_integer)
-        .ok_or(LoginError::InvalidResponse("MobileMe delegate status"))?;
-    if status != 0 {
-        return Err(LoginError::DelegateStatus(status));
-    }
-    let settings = delegate
+
+    match delegate.get("status").and_then(Value::as_signed_integer) {
+        Some(0) => Ok(()),
+        Some(status) => Err(LoginError::DelegateStatus(status)),
+        None => Err(LoginError::InvalidResponse("MobileMe delegate status")),
+    }?;
+
+    delegate
         .remove("service-data")
         .and_then(Value::into_dictionary)
-        .ok_or(LoginError::InvalidResponse("MobileMe service data"))?;
-    Ok(AccountSettings(settings))
+        .map(AccountSettings)
+        .ok_or(LoginError::InvalidResponse("MobileMe service data"))
 }
 
 #[derive(Debug, Error)]
@@ -212,26 +230,26 @@ pub enum AccountSettingsError {
     #[error("Cannot parse iCloud account settings: {0}")]
     Parsing(#[from] plist::Error),
     #[error("iCloud account settings contain no numeric account ID")]
-    MissingAccountId,
+    MissingAccountID,
     #[error("iCloud returned settings for a different account")]
     AccountMismatch,
 }
 
 pub struct ICloudSession<'lt, 'adi> {
     pub http_session: AccountHTTPSession<'lt, 'adi>,
-    pub dsid: Dsid,
-    token: MmeAuthToken,
+    pub ds_id: DSID,
+    pub token: MmeAuthToken,
 }
 
 impl<'lt, 'adi> ICloudSession<'lt, 'adi> {
     pub fn new(
         http_session: AccountHTTPSession<'lt, 'adi>,
-        dsid: Dsid,
+        ds_id: DSID,
         token: MmeAuthToken,
     ) -> Self {
-        Self {
+        ICloudSession {
             http_session,
-            dsid,
+            ds_id,
             token,
         }
     }
@@ -252,7 +270,7 @@ impl<'lt, 'adi> ICloudSession<'lt, 'adi> {
         Ok(self
             .anisette_request_builder(method, url)?
             .header("X-Apple-ADSID", self.http_session.alt_dsid.as_ref())
-            .basic_auth(self.dsid.as_ref(), Some(self.token.as_ref())))
+            .basic_auth(self.ds_id.as_ref(), Some(self.token.as_ref())))
     }
 
     pub async fn account_settings(&self) -> Result<AccountSettings, AccountSettingsError> {
@@ -267,13 +285,52 @@ impl<'lt, 'adi> ICloudSession<'lt, 'adi> {
             .error_for_status()?
             .bytes()
             .await?;
+
         let settings: AccountSettings = plist::from_bytes(&response)?;
-        let dsid = settings
-            .dsid()
-            .ok_or(AccountSettingsError::MissingAccountId)?;
-        if dsid != self.dsid {
-            return Err(AccountSettingsError::AccountMismatch);
+        match settings.ds_id() {
+            None => Err(AccountSettingsError::MissingAccountID),
+            Some(ds_id) if ds_id != self.ds_id => Err(AccountSettingsError::AccountMismatch),
+            Some(_) => Ok(settings),
         }
-        Ok(settings)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn login_response_yields_the_service_data() {
+        let response = |status: i64, delegate_status: i64| {
+            let response = dict! {
+                "status": status,
+                "delegates": dict! {
+                    "com.apple.mobileme": dict! {
+                        "status": delegate_status,
+                        "service-data": dict! {
+                            "appleAccountInfo": dict! { "dsPrsID": 1234 },
+                            "tokens": dict! { "mmeAuthToken": "token", "cloudKitToken": "" },
+                        },
+                    },
+                },
+            };
+            let mut xml = Vec::new();
+            plist::to_writer_xml(&mut xml, &response).unwrap();
+            xml
+        };
+
+        let settings = parse_login_response(&response(0, 0)).unwrap();
+        assert_eq!(settings.ds_id(), Some(DSID("1234".to_string())));
+        assert_eq!(settings.mme_token().unwrap().as_ref(), "token");
+        assert!(settings.cloudkit_token().is_none());
+
+        assert!(matches!(
+            parse_login_response(&response(1, 0)),
+            Err(LoginError::Status(1))
+        ));
+        assert!(matches!(
+            parse_login_response(&response(0, 2)),
+            Err(LoginError::DelegateStatus(2))
+        ));
     }
 }

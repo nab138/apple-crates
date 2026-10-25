@@ -39,12 +39,21 @@ impl std::fmt::Debug for CoreADIAccount {
 }
 
 impl CoreADIAccount {
-    fn mid(&self) -> &[u8] {
-        unsafe { slice::from_raw_parts(self.mid_ptr, self.mid_len as usize) }
+    // Empty buffers may come with a null pointer.
+    pub(crate) fn mid(&self) -> &[u8] {
+        if self.mid_len == 0 {
+            &[]
+        } else {
+            unsafe { slice::from_raw_parts(self.mid_ptr, self.mid_len as usize) }
+        }
     }
 
-    fn otp(&self) -> &[u8] {
-        unsafe { slice::from_raw_parts(self.otp_ptr, self.otp_len as usize) }
+    pub(crate) fn otp(&self) -> &[u8] {
+        if self.otp_len == 0 {
+            &[]
+        } else {
+            unsafe { slice::from_raw_parts(self.otp_ptr, self.otp_len as usize) }
+        }
     }
 }
 

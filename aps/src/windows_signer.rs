@@ -1,11 +1,10 @@
 mod constants;
 
-use crate::{ActivationSignature, ActivationSigner, activation::sign_sha1};
+use crate::activation::sign_sha1;
+use crate::{ActivationSignature, ActivationSigner};
 use constants::{CERTIFICATE_AUTHORITY_CHAIN, IDENTITIES, PUBLIC_EXPONENT};
-use rsa::{
-    BigUint, RsaPrivateKey,
-    rand_core::{OsRng, RngCore},
-};
+use rsa::rand_core::{OsRng, RngCore};
+use rsa::{BigUint, RsaPrivateKey};
 
 /// Signs activation requests using the embedded Windows activation identities.
 pub struct WindowsActivationSigner {
@@ -23,29 +22,25 @@ impl WindowsActivationSigner {
             PUBLIC_EXPONENT.into(),
         )
         .expect("embedded activation primes must form a valid RSA key");
-        let mut certificate_chain =
-            Vec::with_capacity(identity.certificate.len() + CERTIFICATE_AUTHORITY_CHAIN.len());
-        certificate_chain.extend_from_slice(identity.certificate);
-        certificate_chain.extend_from_slice(CERTIFICATE_AUTHORITY_CHAIN);
-        Self {
+        WindowsActivationSigner {
             private_key,
-            certificate_chain,
+            certificate_chain: [identity.certificate, CERTIFICATE_AUTHORITY_CHAIN].concat(),
         }
     }
 }
 
 impl Default for WindowsActivationSigner {
     fn default() -> Self {
-        Self::new()
+        WindowsActivationSigner::new()
     }
 }
 
 impl ActivationSigner for WindowsActivationSigner {
     type Error = rsa::Error;
 
-    fn sign(&self, xml: &[u8]) -> Result<ActivationSignature, Self::Error> {
+    fn sign(&self, activation_info_xml: &[u8]) -> Result<ActivationSignature, Self::Error> {
         Ok(ActivationSignature {
-            signature: sign_sha1(&self.private_key, xml)?,
+            signature: sign_sha1(&self.private_key, activation_info_xml)?,
             certificate_chain: self.certificate_chain.clone(),
         })
     }

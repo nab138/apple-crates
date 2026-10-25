@@ -11,34 +11,27 @@ pub(crate) enum FileBytes {
 impl FileBytes {
     pub(crate) fn as_slice(&self) -> &[u8] {
         match self {
-            Self::Mapped(map) => map,
-            Self::Owned(bytes) => bytes,
+            FileBytes::Mapped(map) => map,
+            FileBytes::Owned(bytes) => bytes,
         }
     }
 }
 
+/// Map a file read-only, or read it if it can't be mapped (empty files can't).
 pub(crate) fn read_file_bytes(path: &Path) -> Result<FileBytes> {
-    let file = fs::File::open(path).map_err(|source| CodeSignError::io(path, source))?;
-    let len = file
-        .metadata()
-        .map_err(|source| CodeSignError::io(path, source))?
-        .len();
-
+    let file = fs::File::open(path).map_err(CodeSignError::io(path))?;
+    let len = file.metadata().map_err(CodeSignError::io(path))?.len();
     if len == 0 {
         return Ok(FileBytes::Owned(Vec::new()));
     }
 
-    // SAFETY: every mapped read in this crate is created from a file opened for
-    // read-only use and is only exposed as an immutable byte slice. During our
-    // own signing flow, files are mapped after any planned in-process rewrites
-    // for that file and before we write the signed replacement. Concurrent
-    // external mutation of the bundle while signing is outside the supported
-    // contract, matching the same precondition as the D MmFile implementation.
-    let mapped = unsafe { MmapOptions::new().map(&file) };
-    match mapped {
+    // Mappings are dropped before we rewrite a file, but someone else changing the bundle while we
+    // sign it would break us, as it would break the D version of this.
+    let map = unsafe { MmapOptions::new().map(&file) };
+    match map {
         Ok(map) => Ok(FileBytes::Mapped(map)),
         Err(_) => fs::read(path)
             .map(FileBytes::Owned)
-            .map_err(|source| CodeSignError::io(path, source)),
+            .map_err(CodeSignError::io(path)),
     }
 }

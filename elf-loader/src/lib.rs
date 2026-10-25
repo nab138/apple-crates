@@ -1,6 +1,7 @@
 mod elf_hash_table;
-pub mod elf_library;
+mod elf_library;
 
+pub use elf_library::*;
 pub use sysv64::sysv64 as linux_cc;
 
 #[cfg(target_arch = "x86_64")]

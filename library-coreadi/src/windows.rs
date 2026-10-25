@@ -1,12 +1,16 @@
 // TODO move this to another crate
 
+use crate::CoreADIDispatcherFn;
 use adi::core_adi::{CoreADIADIProxy, CoreADIParameters, CoreADIProxy};
+use adi::proxy::ADIError;
 use md5::{Digest, Md5};
-use std::ffi::{CStr, OsStr};
+use std::ffi::{CStr, OsStr, OsString};
 use std::io;
-use std::os::windows::ffi::OsStrExt;
+use std::io::{Read, Seek, SeekFrom};
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
+use thiserror::Error;
 use windows_sys::Win32::Foundation::{
     ERROR_BUFFER_OVERFLOW, ERROR_MORE_DATA, FreeLibrary, HMODULE,
 };
@@ -122,8 +126,7 @@ fn registry_path(key: HKEY, name: &CStr) -> Option<PathBuf> {
         return None;
     }
     let len = data.iter().position(|c| *c == 0).unwrap_or(data.len());
-    use std::os::windows::ffi::OsStringExt;
-    Some(std::ffi::OsString::from_wide(&data[..len]).into())
+    Some(OsString::from_wide(&data[..len]).into())
 }
 
 fn first_mac() -> Option<Vec<u8>> {
@@ -258,12 +261,10 @@ pub fn library_candidates() -> Vec<PathBuf> {
                 root,
                 c"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\iTunes.exe",
                 view,
-            ) {
-                if let Some(path) = registry_path(key.0, c"") {
-                    if let Some(parent) = path.parent() {
-                        add_directory(&mut candidates, parent);
-                    }
-                }
+            ) && let Some(path) = registry_path(key.0, c"")
+                && let Some(parent) = path.parent()
+            {
+                add_directory(&mut candidates, parent);
             }
         }
     }
@@ -312,15 +313,15 @@ pub fn library_candidates() -> Vec<PathBuf> {
 }
 
 fn compatible_library(path: &Path) -> bool {
-    use std::io::{Read, Seek, SeekFrom};
-    let Ok(mut file) = std::fs::File::open(path) else {
-        return false;
+    let mut file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(_) => return false,
     };
     let mut dos = [0; 64];
     if file.read_exact(&mut dos).is_err() || &dos[..2] != b"MZ" {
         return false;
     }
-    let offset = u32::from_le_bytes(dos[60..64].try_into().unwrap());
+    let offset = u32::from_le_bytes([dos[60], dos[61], dos[62], dos[63]]);
     if file.seek(SeekFrom::Start(offset as u64)).is_err() {
         return false;
     }
@@ -343,14 +344,23 @@ pub fn find_library() -> Option<PathBuf> {
         .find(|path| compatible_library(path))
 }
 
+// Callers already say which library failed to load.
+#[derive(Debug, Error)]
+pub enum WindowsCoreADILoadingError {
+    #[error(transparent)]
+    Loading(#[from] io::Error),
+    #[error(transparent)]
+    Initialization(#[from] ADIError),
+}
+
 /// Owns the DLL and uses its directory for dependency resolution, without changing PATH.
 pub struct WindowsCoreADIProxy {
     module: HMODULE,
-    dispatcher: unsafe extern "C" fn(u32, *const CoreADIParameters) -> i32,
+    dispatcher: CoreADIDispatcherFn,
 }
 
 impl WindowsCoreADIProxy {
-    pub fn open(path: &Path) -> Result<Self, Box<dyn std::error::Error>> {
+    pub fn open(path: &Path) -> Result<Self, WindowsCoreADILoadingError> {
         let path = std::fs::canonicalize(path)?;
         let module = unsafe {
             LoadLibraryExW(
@@ -362,17 +372,20 @@ impl WindowsCoreADIProxy {
         if module.is_null() {
             return Err(io::Error::last_os_error().into());
         }
-        let symbol = unsafe { GetProcAddress(module, c"vdfut768ig".as_ptr().cast()) };
-        let Some(symbol) = symbol else {
-            let error = io::Error::last_os_error();
-            unsafe {
-                FreeLibrary(module);
-            }
-            return Err(error.into());
-        };
-        let proxy = Self {
+        let symbol =
+            unsafe { GetProcAddress(module, c"vdfut768ig".as_ptr().cast()) }.ok_or_else(|| {
+                let error = io::Error::last_os_error();
+                unsafe { FreeLibrary(module) };
+                error
+            })?;
+
+        let proxy = WindowsCoreADIProxy {
             module,
-            dispatcher: unsafe { std::mem::transmute(symbol) },
+            dispatcher: unsafe {
+                std::mem::transmute::<unsafe extern "system" fn() -> isize, CoreADIDispatcherFn>(
+                    symbol,
+                )
+            },
         };
         proxy.initialize()?;
         Ok(proxy)

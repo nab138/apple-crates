@@ -1,9 +1,9 @@
 use crate::calls::ADIMessage;
 use serde::{Serialize, Serializer};
 use std::ffi::CStr;
-use std::fmt::{Debug, Display};
 use std::marker::PhantomData;
 use std::ops::Deref;
+use thiserror::Error;
 
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub enum EncryptionType {
@@ -21,70 +21,69 @@ impl From<EncryptionType> for u32 {
 }
 
 impl Serialize for EncryptionType {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        let encryption_type: u32 = (*self).into();
-        encryption_type.serialize(serializer)
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        u32::from(*self).serialize(serializer)
     }
 }
 
 #[repr(i32)]
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Error)]
 pub enum ADIError {
-    // -45001 - Invalid parameters, have all the library fields been properly initialized?
+    #[error("Invalid parameters, have all the library fields been properly initialized? (-45001)")]
     InvalidParameters = -45001,
-    // -45002 - Invalid parameters.
+    #[error("Invalid parameters (-45002)")]
     InvalidParameters2 = -45002,
-    // -45003 - Trust Key is invalid
+    #[error("Trust Key is invalid (-45003)")]
     InvalidTK = -45003,
     // -45004 - Unknown, but observed in fm23w5mn5o
     // <unknown = -45004>,
-    // -45006 - Valid PTM/TK pair, but not matching the inner ADI state.
+    #[error("Valid PTM/TK pair, but not matching the inner ADI state (-45006)")]
     PTMTKPairMismatch = -45006,
-    // -45012 - Thread error
+    #[error("Thread error (-45012)")]
     ThreadingError = -45012,
-    // -45016 - Mach call failed, can't contact adid.
+    #[error("Mach call failed, can't contact adid (-45016)")]
     UnreachableADID = -45016,
-    // -45017 - Mach call cannot be sent to adid, have you got the right entitlements?
+    #[error("Mach call cannot be sent to adid, have you got the right entitlements? (-45017)")]
     MachMessageError = -45017,
-    // -45018 - Unknown encryption scheme given to CoreADI.
+    #[error("Unknown encryption scheme given to CoreADI (-45018)")]
     InvalidEncryptionScheme = -45018,
-    // -45019 - Unimplemented call
+    #[error("Unimplemented call (-45019)")]
     InvalidFunctionCode = -45019,
-    // -45020 - Cannot decrypt the input parameter block.
+    #[error("Cannot decrypt the input parameter block (-45020)")]
     InvalidParameterBody = -45020,
-    // -45025 - Unknown session number.
+    #[error("Unknown session number (-45025)")]
     InvalidSession = -45025,
-    // -45026 - Empty session number.
+    #[error("Empty session number (-45026)")]
     EmptySession = -45026,
-    // -45031 - Cryptographic block: Invalid input header.
+    #[error("Cryptographic block: Invalid input header (-45031)")]
     InvalidEncryptedBlockHeader = -45031,
-    // -45032 - Cryptographic block: Invalid input length.
+    #[error("Cryptographic block: Invalid input length (-45032)")]
     InvalidEncryptedBlockLength = -45032,
-    // -45033 - Cryptographic block: Input has been tampered with.
+    #[error("Cryptographic block: Input has been tampered with (-45033)")]
     InvalidEncryptedBlockContent = -45033,
-    // -45034 - Invalid ADI call: input buffer is too small.
+    #[error("Invalid ADI call: input buffer is too small (-45034)")]
     InvalidADICall = -45034,
-    // -45036 - Invalid time.
+    #[error("Invalid time (-45036)")]
     InvalidTime = -45036,
-    // -45046 - Invalid hardware identifiers.
+    #[error("Invalid hardware identifiers (-45046)")]
     InvalidHardwareIdentifiers = -45046,
-    // -45054 - Filesystem error.
-    FilesystemError,
-    // -45061 - Device has not been provisioned.
+    #[error("Filesystem error (-45054)")]
+    FilesystemError = -45054,
+    #[error("Device has not been provisioned (-45061)")]
     NotProvisioned = -45061,
-    // -45062 - No provisioning data to erase.
+    #[error("No provisioning data to erase (-45062)")]
     NoProvisioningToErase = -45062,
-    // -45063 - Another provisioning session is pending.
+    #[error("Another provisioning session is pending (-45063)")]
     PendingSession = -45063,
-    // -45066 - Session has been previously ended.
+    #[error("Session has been previously ended (-45066)")]
     TerminatedSession = -45066,
-    // -45075 - Cannot load the CoreADI executable.
+    #[error("Cannot load the CoreADI executable (-45075)")]
     LibraryLoadingError = -45075,
-    // -45076 - This CoreADI distribution has been phased out in favor of adid. Downgrade CoreADI or switch to adid.
+    #[error(
+        "This CoreADI distribution has been phased out in favor of adid. Downgrade CoreADI or switch to adid (-45076)"
+    )]
     UnsupportedCoreADI = -45076,
+    #[error("Unknown error ({0})")]
     UnknownError(i32) = -1,
 }
 
@@ -92,32 +91,32 @@ impl ADIError {
     /// Returns the native ADI error code, preserving unknown values.
     pub const fn code(&self) -> i32 {
         match self {
-            Self::InvalidParameters => -45001,
-            Self::InvalidParameters2 => -45002,
-            Self::InvalidTK => -45003,
-            Self::PTMTKPairMismatch => -45006,
-            Self::ThreadingError => -45012,
-            Self::UnreachableADID => -45016,
-            Self::MachMessageError => -45017,
-            Self::InvalidEncryptionScheme => -45018,
-            Self::InvalidFunctionCode => -45019,
-            Self::InvalidParameterBody => -45020,
-            Self::InvalidSession => -45025,
-            Self::EmptySession => -45026,
-            Self::InvalidEncryptedBlockHeader => -45031,
-            Self::InvalidEncryptedBlockLength => -45032,
-            Self::InvalidEncryptedBlockContent => -45033,
-            Self::InvalidADICall => -45034,
-            Self::InvalidTime => -45036,
-            Self::InvalidHardwareIdentifiers => -45046,
-            Self::FilesystemError => -45054,
-            Self::NotProvisioned => -45061,
-            Self::NoProvisioningToErase => -45062,
-            Self::PendingSession => -45063,
-            Self::TerminatedSession => -45066,
-            Self::LibraryLoadingError => -45075,
-            Self::UnsupportedCoreADI => -45076,
-            Self::UnknownError(code) => *code,
+            ADIError::InvalidParameters => -45001,
+            ADIError::InvalidParameters2 => -45002,
+            ADIError::InvalidTK => -45003,
+            ADIError::PTMTKPairMismatch => -45006,
+            ADIError::ThreadingError => -45012,
+            ADIError::UnreachableADID => -45016,
+            ADIError::MachMessageError => -45017,
+            ADIError::InvalidEncryptionScheme => -45018,
+            ADIError::InvalidFunctionCode => -45019,
+            ADIError::InvalidParameterBody => -45020,
+            ADIError::InvalidSession => -45025,
+            ADIError::EmptySession => -45026,
+            ADIError::InvalidEncryptedBlockHeader => -45031,
+            ADIError::InvalidEncryptedBlockLength => -45032,
+            ADIError::InvalidEncryptedBlockContent => -45033,
+            ADIError::InvalidADICall => -45034,
+            ADIError::InvalidTime => -45036,
+            ADIError::InvalidHardwareIdentifiers => -45046,
+            ADIError::FilesystemError => -45054,
+            ADIError::NotProvisioned => -45061,
+            ADIError::NoProvisioningToErase => -45062,
+            ADIError::PendingSession => -45063,
+            ADIError::TerminatedSession => -45066,
+            ADIError::LibraryLoadingError => -45075,
+            ADIError::UnsupportedCoreADI => -45076,
+            ADIError::UnknownError(code) => *code,
         }
     }
 }
@@ -155,74 +154,6 @@ impl From<i32> for ADIError {
     }
 }
 
-impl Display for ADIError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            ADIError::InvalidParameters => write!(
-                f,
-                "Invalid parameters, have all the library fields been properly initialized? (-45001)"
-            ),
-            ADIError::InvalidParameters2 => write!(f, "Invalid parameters. (-45002)"),
-            ADIError::InvalidTK => write!(f, "Trust Key is invalid (-45003)"),
-            ADIError::PTMTKPairMismatch => write!(
-                f,
-                "Valid PTM/TK pair, but not matching the inner ADI state. (-45006)"
-            ),
-            ADIError::ThreadingError => write!(f, "Thread error (-45012)"),
-            ADIError::UnreachableADID => {
-                write!(f, "Mach call failed, can't contact adid. (-45016)")
-            }
-            ADIError::MachMessageError => write!(
-                f,
-                "Mach call cannot be sent to adid, have you got the right entitlements? (-45017)"
-            ),
-            ADIError::InvalidEncryptionScheme => {
-                write!(f, "Unknown encryption scheme given to CoreADI. (-45018)")
-            }
-            ADIError::InvalidFunctionCode => write!(f, "Unimplemented call (-45019)"),
-            ADIError::InvalidParameterBody => {
-                write!(f, "Cannot decrypt the input parameter block. (-45020)")
-            }
-            ADIError::InvalidSession => write!(f, "Unknown session number. (-45025)"),
-            ADIError::EmptySession => write!(f, "Empty session number. (-45026)"),
-            ADIError::InvalidEncryptedBlockHeader => {
-                write!(f, "Cryptographic block: Invalid input header. (-45031)")
-            }
-            ADIError::InvalidEncryptedBlockLength => {
-                write!(f, "Cryptographic block: Invalid input length. (-45032)")
-            }
-            ADIError::InvalidEncryptedBlockContent => write!(
-                f,
-                "Cryptographic block: Input has been tampered with. (-45033)"
-            ),
-            ADIError::InvalidADICall => {
-                write!(f, "Invalid ADI call: input buffer is too small. (-45034)")
-            }
-            ADIError::InvalidTime => write!(f, "Invalid time. (-45036)"),
-            ADIError::InvalidHardwareIdentifiers => {
-                write!(f, "Invalid hardware identifiers. (-45046)")
-            }
-            ADIError::FilesystemError => write!(f, "Filesystem error. (-45054)"),
-            ADIError::NotProvisioned => write!(f, "Device has not been provisioned. (-45061)"),
-            ADIError::NoProvisioningToErase => write!(f, "No provisioning data to erase. (-45062)"),
-            ADIError::PendingSession => {
-                write!(f, "Another provisioning session is pending. (-45063)")
-            }
-            ADIError::TerminatedSession => write!(f, "Session has been previously ended. (-45066)"),
-            ADIError::LibraryLoadingError => {
-                write!(f, "Cannot load the CoreADI executable. (-45075)")
-            }
-            ADIError::UnsupportedCoreADI => write!(
-                f,
-                "This CoreADI distribution has been phased out in favor of adid. Downgrade CoreADI or switch to adid. (-45076)"
-            ),
-            ADIError::UnknownError(n) => write!(f, "Unknown error. ({n})"),
-        }
-    }
-}
-
-impl std::error::Error for ADIError {}
-
 pub type ADIResult<T> = Result<T, ADIError>;
 
 #[derive(Serialize, PartialEq, Debug)]
@@ -240,10 +171,7 @@ impl<'lt, T> Deref for ADIBuffer<'lt, T> {
     type Target = [T];
 
     fn deref(&self) -> &Self::Target {
-        match self.0 {
-            Some(arr) => arr,
-            None => &[],
-        }
+        self.0.unwrap_or_default()
     }
 }
 
@@ -319,8 +247,8 @@ pub trait ADIProxy {
 }
 
 #[cfg(test)]
-mod error_code_tests {
-    use super::ADIError;
+mod tests {
+    use super::*;
 
     #[test]
     fn native_error_codes_round_trip() {

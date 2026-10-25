@@ -8,10 +8,9 @@ mod url_switch;
 
 use crate::bundle_information::BundleInformation;
 use crate::device::Device;
-use crate::grandslam::AuthOutcome::AnisetteResyncRequired;
 use crate::http_session::{
     AnisetteHTTPSession, AppleError, BasicHTTPSession, HTTPSession, HTTPSessionCreationError,
-    URLBagError, parse_status,
+    URLBag, URLBagError, parse_status,
 };
 use crate::plist_request::dict_to_body;
 pub use account::*;
@@ -22,7 +21,6 @@ pub use anisette::*;
 pub use app::*;
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
-use bytes::Bytes;
 use cbc::cipher::{BlockModeDecrypt, KeyIvInit};
 use chrono::{Local, SecondsFormat};
 pub use heartbeat::*;
@@ -32,6 +30,7 @@ use plist::{Dictionary, Value};
 use plist_macros::{array, dict};
 use reqwest::{Certificate, Method};
 use sha2::{Digest, Sha256};
+use srp::ClientVerifier;
 use srp::groups::G2048;
 use thiserror::Error;
 pub use url_switch::*;
@@ -41,15 +40,6 @@ const ROOT_CA: &[u8] = include_bytes!("grandslam/root-ca.pem");
 /// Build an HTTP session for interacting with grandslam endpoints.
 /// It will connect to the default production servers, and identifies itself as the application
 /// described in `client_bundle_info` running on the device `device`.
-///
-/// # Arguments
-///
-/// * `device`: device information sent to Apple
-/// * `client_bundle_info`: application information sent to Apple
-///
-/// returns: Result<HTTPSession, HTTPSessionCreationError>
-///
-/// # Examples
 ///
 /// ```no_run
 /// use grandslam::bundle_information::AUTH_KIT_BUNDLE_INFORMATION;
@@ -93,15 +83,14 @@ pub async fn http_session_with_idms_env(
     http_session_with_custom_bag_url(device, client_bundle_info, bag_url(idms_env)).await
 }
 
-pub(crate) fn parse_url_bag_response(url_bag_response: Bytes) -> Result<Dictionary, URLBagError> {
-    let url_bag_plist = plist::from_bytes::<Dictionary>(&url_bag_response)
-        .map_err(|_| URLBagError::Parsing)?
-        .get("urls")
-        .and_then(Value::as_dictionary)
-        .cloned()
-        .ok_or(URLBagError::InvalidUrlBag)?;
+pub(crate) fn parse_url_bag_response(url_bag_response: &[u8]) -> Result<URLBag, URLBagError> {
+    let mut url_bag_response: Dictionary =
+        plist::from_bytes(url_bag_response).map_err(|_| URLBagError::Parsing)?;
 
-    Ok(url_bag_plist)
+    url_bag_response
+        .remove("urls")
+        .and_then(Value::into_dictionary)
+        .ok_or(URLBagError::InvalidUrlBag)
 }
 
 pub async fn http_session_with_custom_bag_url<'lt>(
@@ -118,15 +107,12 @@ pub async fn http_session_with_custom_bag_url<'lt>(
     let url_bag_response = http_session
         .request_builder(Method::GET, url)
         .send()
-        .await
-        .map_err(HTTPSessionCreationError::Reqwest)?
-        .error_for_status()
-        .map_err(HTTPSessionCreationError::Reqwest)?
+        .await?
+        .error_for_status()?
         .bytes()
-        .await
-        .map_err(HTTPSessionCreationError::Reqwest)?;
+        .await?;
 
-    let url_bag = parse_url_bag_response(url_bag_response)
+    let url_bag = parse_url_bag_response(&url_bag_response)
         .map_err(|_| HTTPSessionCreationError::InvalidURLBagResponseStructure)?;
 
     HTTPSession::new(http_session, url_bag)
@@ -142,7 +128,7 @@ pub enum AuthOutcome {
     UrlSwitchingRequired(String),
 }
 
-#[derive(Error, Debug)]
+#[derive(Debug, Error)]
 pub enum AuthError {
     #[error("Could not log-in to Apple servers: {0}")]
     Apple(#[from] AppleError),
@@ -216,27 +202,24 @@ pub fn build_client_provided_data(
     Ok(client_provided_data)
 }
 
-#[repr(u64)]
 enum StatusCode {
-    Success = 200,
-    SecondaryActionRequired = 409,
-    AnisetteReprovisionRequired = 433,
-    AnisetteResyncRequired = 434,
-    UrlSwitchingRequired = 435,
+    Success,
+    SecondaryActionRequired,
+    AnisetteReprovisionRequired,
+    AnisetteResyncRequired,
+    URLSwitchingRequired,
 }
 
 impl TryFrom<u64> for StatusCode {
     type Error = ();
 
-    fn try_from(v: u64) -> Result<Self, Self::Error> {
-        match v {
-            x if x == Self::Success as u64 => Ok(Self::Success),
-            x if x == Self::SecondaryActionRequired as u64 => Ok(Self::SecondaryActionRequired),
-            x if x == Self::AnisetteReprovisionRequired as u64 => {
-                Ok(Self::AnisetteReprovisionRequired)
-            }
-            x if x == Self::AnisetteResyncRequired as u64 => Ok(Self::AnisetteResyncRequired),
-            x if x == Self::UrlSwitchingRequired as u64 => Ok(Self::UrlSwitchingRequired),
+    fn try_from(status_code: u64) -> Result<Self, Self::Error> {
+        match status_code {
+            200 => Ok(StatusCode::Success),
+            409 => Ok(StatusCode::SecondaryActionRequired),
+            433 => Ok(StatusCode::AnisetteReprovisionRequired),
+            434 => Ok(StatusCode::AnisetteResyncRequired),
+            435 => Ok(StatusCode::URLSwitchingRequired),
             _ => Err(()),
         }
     }
@@ -286,9 +269,9 @@ pub async fn login_with_continuation_token(
 }
 
 #[derive(Clone, Copy)]
-enum LoginCredential<'a> {
-    Password(&'a str),
-    ContinuationToken(&'a ContinuationToken),
+enum LoginCredential<'lt> {
+    Password(&'lt str),
+    ContinuationToken(&'lt ContinuationToken),
 }
 
 async fn login_with_credential(
@@ -313,7 +296,7 @@ async fn login_with_credential(
                 cpd.insert("bootstrap".into(), true.into());
                 cpd.insert("ckgen".into(), true.into());
             }
-        };
+        }
 
         cpd
     };
@@ -358,39 +341,39 @@ async fn login_with_credential(
 
     let response_dict = response_plist
         .get("Response")
-        .and_then(|response| response.as_dictionary())
+        .and_then(Value::as_dictionary)
         .ok_or_else(|| AuthError::Structure(response_plist.clone()))?;
 
     let status = response_dict
         .get("Status")
-        .and_then(|status| status.as_dictionary())
+        .and_then(Value::as_dictionary)
         .ok_or_else(|| AuthError::Structure(response_plist.clone()))?;
 
-    parse_status(status).map_err(AuthError::Apple)?;
+    parse_status(status)?;
 
     let iteration_count = response_dict
         .get("i")
-        .and_then(|iteration_count| iteration_count.as_unsigned_integer())
+        .and_then(Value::as_unsigned_integer)
         .ok_or_else(|| AuthError::Structure(response_plist.clone()))?;
 
     let salt = response_dict
         .get("s")
-        .and_then(|salt| salt.as_data())
+        .and_then(Value::as_data)
         .ok_or_else(|| AuthError::Structure(response_plist.clone()))?;
 
     let selected_protocol = response_dict
         .get("sp")
-        .and_then(|selected_protocol| selected_protocol.as_string())
+        .and_then(Value::as_string)
         .ok_or_else(|| AuthError::Structure(response_plist.clone()))?;
 
     let cookie = response_dict
         .get("c")
-        .and_then(|cookie| cookie.as_string())
+        .and_then(Value::as_string)
         .ok_or_else(|| AuthError::Structure(response_plist.clone()))?;
 
     let b = response_dict
         .get("B")
-        .and_then(|b| b.as_data())
+        .and_then(Value::as_data)
         .ok_or_else(|| AuthError::Structure(response_plist.clone()))?;
 
     let secret = match credential {
@@ -404,9 +387,7 @@ async fn login_with_credential(
         "s2k" | "s4k" => Sha256::digest(secret).to_vec(),
         // SRP with a 2048-bit long A + fo?
         "s2k_fo" => hex::encode(Sha256::digest(secret)).into_bytes(),
-        _ => {
-            return Err(AuthError::UnknownProtocol(selected_protocol.into()));
-        }
+        protocol => return Err(AuthError::UnknownProtocol(protocol.to_string())),
     };
 
     let processed_password = {
@@ -458,83 +439,47 @@ async fn login_with_credential(
 
     let response_dict = response_plist
         .get("Response")
-        .and_then(|response| response.as_dictionary())
+        .and_then(Value::as_dictionary)
         .ok_or_else(|| AuthError::Structure(response_plist.clone()))?;
 
     // println!("Response: {response_dict:?}");
 
     let status = response_dict
         .get("Status")
-        .and_then(|status| status.as_dictionary())
+        .and_then(Value::as_dictionary)
         .ok_or_else(|| AuthError::Structure(response_plist.clone()))?;
 
     parse_status(status)?;
 
     let status_code: StatusCode = status
         .get("hsc")
-        .and_then(|status_code| status_code.as_unsigned_integer())
+        .and_then(Value::as_unsigned_integer)
         .unwrap_or(0)
         .try_into()
         .map_err(|_| AuthError::Structure(response_plist.clone()))?;
 
-    let server_provided_data = response_dict
+    let server_provided_data: Option<ServerProvidedData> = response_dict
         .get("spd")
-        .and_then(|server_provided_data| server_provided_data.as_data())
-        .map::<Result<_, AuthError>, _>(|server_provided_data| {
-            let server_reply = response_dict
+        .and_then(Value::as_data)
+        .map(|server_provided_data| {
+            let server_proof = response_dict
                 .get("M2")
-                .and_then(|server_reply| server_reply.as_data())
+                .and_then(Value::as_data)
                 .ok_or_else(|| AuthError::Structure(response_plist.clone()))?;
 
-            verifier
-                .verify_server(server_reply)
-                .map_err(AuthError::SRP)?;
-
-            // The session is now verified, let's grab those tokens!
-            let session_key = verifier.key();
-
-            // The session key here is of a known length, we know those can't fail.
-            let extra_data_key = Hmac::<Sha256>::new_from_slice(session_key)
-                .expect("the length is wrong??")
-                .chain_update("extra data key:")
-                .finalize()
-                .into_bytes();
-
-            let extra_data_iv = Hmac::<Sha256>::new_from_slice(session_key)
-                .expect("the length is wrong??")
-                .chain_update("extra data iv:")
-                .finalize()
-                .into_bytes();
-
-            let server_provided_data = cbc::Decryptor::<aes::Aes256>::new_from_slices(
-                &extra_data_key,
-                &extra_data_iv[..16],
-            )
-            .expect("the lengths are wrong??")
-            .decrypt_padded_vec::<Pkcs7>(server_provided_data)
-            .map_err(AuthError::Decryption)?;
-
-            let server_provided_data: Dictionary = plist::from_bytes(&server_provided_data)
-                .map_err(|error| AuthError::Parsing {
-                    auth_step: 3,
-                    error,
-                })?;
-
-            Ok(ServerProvidedData(server_provided_data))
+            decrypt_server_provided_data(&verifier, server_proof, server_provided_data)
         })
         .transpose()?;
 
     match status_code {
-        StatusCode::Success => {
-            let server_provided_data =
-                server_provided_data.expect("No server data has been provided??");
-            Ok(AuthOutcome::Success(server_provided_data))
-        }
+        StatusCode::Success => server_provided_data
+            .map(AuthOutcome::Success)
+            .ok_or_else(|| AuthError::Structure(response_plist)),
         StatusCode::SecondaryActionRequired => {
             let action_url = status
                 .get("au")
-                .and_then(|action_url| action_url.as_string())
-                .map(|action_url| action_url.to_string())
+                .and_then(Value::as_string)
+                .map(String::from)
                 .ok_or_else(|| AuthError::Structure(response_plist))?;
 
             Ok(AuthOutcome::SecondaryActionRequired(
@@ -546,19 +491,19 @@ async fn login_with_credential(
         StatusCode::AnisetteResyncRequired => {
             let sim = status
                 .get("X-Apple-I-MD-DATA")
-                .and_then(|sim| sim.as_string())
+                .and_then(Value::as_string)
                 .ok_or_else(|| AuthError::Structure(response_plist.clone()))?;
 
             let sim = BASE64_STANDARD
                 .decode(sim)
                 .map_err(|_| AuthError::Structure(response_plist.clone()))?;
 
-            Ok(AnisetteResyncRequired(sim))
+            Ok(AuthOutcome::AnisetteResyncRequired(sim))
         }
-        StatusCode::UrlSwitchingRequired => {
+        StatusCode::URLSwitchingRequired => {
             let url_switching_data = status
                 .get("X-Apple-I-Data")
-                .and_then(|data| data.as_string())
+                .and_then(Value::as_string)
                 .ok_or_else(|| AuthError::Structure(response_plist.clone()))?;
 
             Ok(AuthOutcome::UrlSwitchingRequired(
@@ -566,4 +511,42 @@ async fn login_with_credential(
             ))
         }
     }
+}
+
+/// Check the server's proof, then decrypt its data with the session key.
+fn decrypt_server_provided_data(
+    verifier: &ClientVerifier<Sha256>,
+    server_proof: &[u8],
+    server_provided_data: &[u8],
+) -> Result<ServerProvidedData, AuthError> {
+    verifier.verify_server(server_proof)?;
+
+    // The session is now verified, let's grab those tokens!
+    let session_key = verifier.key();
+
+    // The session key here is of a known length, we know those can't fail.
+    let extra_data_key = Hmac::<Sha256>::new_from_slice(session_key)
+        .expect("the length is wrong??")
+        .chain_update("extra data key:")
+        .finalize()
+        .into_bytes();
+
+    let extra_data_iv = Hmac::<Sha256>::new_from_slice(session_key)
+        .expect("the length is wrong??")
+        .chain_update("extra data iv:")
+        .finalize()
+        .into_bytes();
+
+    let server_provided_data =
+        cbc::Decryptor::<aes::Aes256>::new_from_slices(&extra_data_key, &extra_data_iv[..16])
+            .expect("the lengths are wrong??")
+            .decrypt_padded_vec::<Pkcs7>(server_provided_data)?;
+
+    let server_provided_data: Dictionary =
+        plist::from_bytes(&server_provided_data).map_err(|error| AuthError::Parsing {
+            auth_step: 3,
+            error,
+        })?;
+
+    Ok(ServerProvidedData(server_provided_data))
 }

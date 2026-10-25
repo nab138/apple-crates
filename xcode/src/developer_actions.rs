@@ -334,10 +334,31 @@ pub struct UpdateAppIdResponse {
 pub struct UpdateAppIdAction {
     pub app_id_id: String,
     pub team_id: TeamID,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_optional_value"
+    )]
     pub name: Option<String>,
-    #[serde(flatten)]
-    pub features: Dictionary,
+    /// Optional legacy feature flags, encoded at the request's top level.
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    pub features: Option<Dictionary>,
+    /// Requested entitlements, encoded as a nested dictionary.
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_optional_value"
+    )]
+    pub entitlements: Option<Dictionary>,
+}
+
+// plist's map serializer tags Option::Some; these fields must carry the value directly.
+fn serialize_optional_value<T: Serialize, S: serde::Serializer>(
+    value: &Option<T>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match value {
+        Some(value) => value.serialize(serializer),
+        None => serializer.serialize_none(),
+    }
 }
 
 impl_developer_action!(
@@ -413,7 +434,8 @@ impl_developer_action!(
 #[serde(rename_all = "camelCase")]
 pub struct AssignApplicationGroupToAppIdAction {
     pub app_id_id: String,
-    pub application_groups: String,
+    /// The portal replaces the App ID's groups with these, and refuses an empty list.
+    pub application_groups: Vec<String>,
     pub team_id: TeamID,
 }
 
@@ -452,3 +474,100 @@ impl_developer_action!(
     DownloadTeamProvisioningProfileResponse,
     [crate::IOS, crate::TvOS, crate::WatchOS]
 );
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{DeveloperActionBase, IOSRequest};
+    use plist::Value;
+
+    fn update_request(
+        features: Option<Dictionary>,
+        entitlements: Option<Dictionary>,
+    ) -> Dictionary {
+        let request = IOSRequest::new(UpdateAppIdAction {
+            app_id_id: String::from("APPID"),
+            team_id: TeamID::from("TEAM"),
+            name: None,
+            features,
+            entitlements,
+        });
+        assert_eq!(
+            IOSRequest::<UpdateAppIdAction>::action(),
+            "ios/updateAppId.action"
+        );
+        request.request()
+    }
+
+    #[test]
+    fn app_id_updates_encode_entitlements_as_a_dictionary() {
+        let entitlements = Dictionary::from_iter([
+            ("application-identifier", Value::from("com.example.app")),
+            (
+                "keychain-access-groups",
+                Value::Array(vec![Value::from("com.example.app.*")]),
+            ),
+        ]);
+        let request = update_request(None, Some(entitlements.clone()));
+        assert_eq!(request.get("appIdId"), Some(&Value::from("APPID")));
+        assert_eq!(request.get("teamId"), Some(&Value::from("TEAM")));
+        assert_eq!(
+            request.get("entitlements"),
+            Some(&Value::Dictionary(entitlements))
+        );
+        assert!(!request.contains_key("application-identifier"));
+        assert!(!request.contains_key("features"));
+        assert!(!request.contains_key("name"));
+    }
+
+    #[test]
+    fn app_id_updates_keep_features_flattened_alongside_entitlements() {
+        let features = Dictionary::from_iter([("APG3427HIY", Value::Boolean(true))]);
+        let request = update_request(Some(features), Some(Dictionary::new()));
+        assert_eq!(request.get("APG3427HIY"), Some(&Value::Boolean(true)));
+        assert_eq!(
+            request.get("entitlements"),
+            Some(&Value::Dictionary(Dictionary::new()))
+        );
+        assert!(!request.contains_key("features"));
+    }
+
+    #[test]
+    fn app_id_updates_encode_names_without_option_tags() {
+        let request = IOSRequest::new(UpdateAppIdAction {
+            app_id_id: String::from("APPID"),
+            team_id: TeamID::from("TEAM"),
+            name: Some(String::from("Example")),
+            features: None,
+            entitlements: None,
+        });
+        assert_eq!(request.request().get("name"), Some(&Value::from("Example")));
+    }
+
+    #[test]
+    fn app_id_updates_omit_unspecified_dictionaries() {
+        let request = update_request(None, None);
+        assert!(!request.contains_key("features"));
+        assert!(!request.contains_key("entitlements"));
+    }
+
+    #[test]
+    fn application_groups_are_a_list() {
+        let request = IOSRequest::new(AssignApplicationGroupToAppIdAction {
+            app_id_id: String::from("8T4D9KSP2Q"),
+            application_groups: vec![String::from("GQ2W8R5T3Y"), String::from("HN6M4K9P2X")],
+            team_id: TeamID::from("ABCDE12345"),
+        });
+        assert_eq!(
+            IOSRequest::<AssignApplicationGroupToAppIdAction>::action(),
+            "ios/assignApplicationGroupToAppId.action"
+        );
+        assert_eq!(
+            request.request().get("applicationGroups"),
+            Some(&Value::Array(vec![
+                Value::from("GQ2W8R5T3Y"),
+                Value::from("HN6M4K9P2X"),
+            ]))
+        );
+    }
+}

@@ -1,15 +1,19 @@
 use super::app::{AppToken, RawToken, Token, TokenBag};
 use crate::grandslam::{ContinuationToken, build_client_provided_data};
 use crate::http_session::{AnisetteHTTPSession, AppleError, parse_status};
+use crate::plist_request::dict_to_body;
 use adi::proxy::{ADIError, ADIResult};
 use aes::Aes256;
 use aes::cipher::consts::U16;
 use aes_gcm::aead::{Aead, Payload};
 use aes_gcm::{AesGcm, KeyInit};
+use base64::Engine;
+use base64::prelude::BASE64_STANDARD;
 use hmac::{Hmac, Mac};
 use log::warn;
 use plist::{Dictionary, Value};
 use plist_macros::{array, dict};
+use reqwest::header::{HeaderMap, HeaderValue};
 use reqwest::{Method, RequestBuilder};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
@@ -22,7 +26,7 @@ pub struct AltDsid(pub(super) String);
 impl AltDsid {
     /// Read the account identifier without requiring any tokens.
     pub fn from_response_headers(
-        headers: &reqwest::header::HeaderMap,
+        headers: &HeaderMap,
     ) -> Result<Option<AltDsid>, ResponseTokenError> {
         Ok(header_text(headers, "x-apple-alternate-id")?.map(AltDsid))
     }
@@ -41,17 +45,13 @@ pub struct IdmsToken(pub(super) String);
 impl IdmsToken {
     /// Read the identity token without requiring app tokens or an account identifier.
     pub fn from_response_headers(
-        headers: &reqwest::header::HeaderMap,
+        headers: &HeaderMap,
     ) -> Result<Option<IdmsToken>, ResponseTokenError> {
         let name = "x-apple-identity-token";
-        let mut values = headers.get_all(name).iter();
-        let token = values
-            .next()
+        let token = single_header(headers, name)?
             .map(|value| header_token(value, name))
             .transpose()?;
-        if values.next().is_some() {
-            return Err(ResponseTokenError::InvalidHeader(name));
-        }
+
         Ok(token.map(|(_, token)| IdmsToken(token.token)))
     }
 }
@@ -83,41 +83,31 @@ impl MasterToken {
     }
 
     /// Web authentication replaces all three credentials together.
-    pub fn from_response_headers(
-        headers: &reqwest::header::HeaderMap,
-    ) -> Result<Self, ResponseTokenError> {
-        use base64::{Engine, prelude::BASE64_STANDARD};
-        let name = "x-apple-identity-token";
-        let mut values = headers.get_all(name).iter();
-        let value = values
-            .next()
-            .ok_or(ResponseTokenError::InvalidHeader(name))?;
-        if values.next().is_some() {
-            return Err(ResponseTokenError::InvalidHeader(name));
-        }
-        let (_, token) = header_token(value, name)?;
+    pub fn from_response_headers(headers: &HeaderMap) -> Result<Self, ResponseTokenError> {
         let decode = |name| {
-            let value =
-                header_text(headers, name)?.ok_or(ResponseTokenError::InvalidHeader(name))?;
-            BASE64_STANDARD
-                .decode(value)
-                .map_err(|_| ResponseTokenError::InvalidHeader(name))
+            header_text(headers, name)?
+                .and_then(|value| BASE64_STANDARD.decode(value).ok())
+                .ok_or(ResponseTokenError::InvalidHeader(name))
         };
+
+        let idms_token = IdmsToken::from_response_headers(headers)?
+            .ok_or(ResponseTokenError::InvalidHeader("x-apple-identity-token"))?;
         let session_key = decode("x-apple-session-key")?;
         let cookie = decode("x-apple-encrypted-session-key")?;
+
         if session_key.len() != 32 {
-            return Err(ResponseTokenError::InvalidHeader("x-apple-session-key"));
-        }
-        if cookie.is_empty() {
-            return Err(ResponseTokenError::InvalidHeader(
+            Err(ResponseTokenError::InvalidHeader("x-apple-session-key"))
+        } else if cookie.is_empty() {
+            Err(ResponseTokenError::InvalidHeader(
                 "x-apple-encrypted-session-key",
-            ));
+            ))
+        } else {
+            Ok(MasterToken {
+                idms_token,
+                session_key: SessionKey(session_key),
+                cookie: AuthCookie(cookie),
+            })
         }
-        Ok(Self {
-            idms_token: IdmsToken(token.token),
-            session_key: SessionKey(session_key),
-            cookie: AuthCookie(cookie),
-        })
     }
 }
 
@@ -127,12 +117,12 @@ pub struct ServerProvidedData(pub(super) Dictionary);
 
 impl ServerProvidedData {
     pub fn alt_dsid(&self) -> Option<AltDsid> {
-        Some(AltDsid(self.0.get("adsid")?.as_string()?.to_owned()))
+        Some(AltDsid(self.0.get("adsid")?.as_string()?.to_string()))
     }
 
     pub fn idms_token(&self) -> Option<IdmsToken> {
         Some(IdmsToken(
-            self.0.get("GsIdmsToken")?.as_string()?.to_owned(),
+            self.0.get("GsIdmsToken")?.as_string()?.to_string(),
         ))
     }
 
@@ -150,17 +140,17 @@ impl ServerProvidedData {
             session_key: self.session_key()?,
             cookie: self.cookie()?,
         };
-        if token.idms_token.0.is_empty()
-            || token.session_key.0.len() != 32
-            || token.cookie.0.is_empty()
-        {
-            return None;
-        }
-        Some(token)
+
+        let valid = !token.idms_token.0.is_empty()
+            && token.session_key.0.len() == 32
+            && !token.cookie.0.is_empty();
+        valid.then_some(token)
     }
 
     pub fn continuation_token(&self) -> Option<ContinuationToken> {
-        Some(ContinuationToken(self.0.get("ck")?.as_string()?.to_owned()))
+        Some(ContinuationToken(
+            self.0.get("ck")?.as_string()?.to_string(),
+        ))
     }
 
     pub fn tokens(&self) -> Option<TokenBag> {
@@ -176,7 +166,7 @@ pub enum AppTokenRequestError {
     Anisette(#[from] ADIError),
     #[error("The provided authentication token is not valid")]
     InvalidAuthToken,
-    // vvvv Internal errors vvvv
+    // vvv Internal errors vvv
     #[error("Invalid URL bag")]
     InvalidURLBag,
     #[error("Network error: {0}")]
@@ -277,14 +267,11 @@ impl<'lt, 'adi> AccountHTTPSession<'lt, 'adi> {
             }
         };
 
-        let mut request_body = Vec::new();
-        plist::to_writer_xml(&mut request_body, &request_plist).expect("Serializing plist failed?");
-
         let response = self
             .anisette_request_builder(Method::POST, gs_service_url)
             .map_err(AppTokenRequestError::Anisette)?
             .header("Content-Type", "text/x-xml-plist")
-            .body(request_body)
+            .body(dict_to_body(request_plist))
             .send()
             .await
             .map_err(AppTokenRequestError::Network)?
@@ -298,19 +285,19 @@ impl<'lt, 'adi> AccountHTTPSession<'lt, 'adi> {
 
         let response_dict = response_plist
             .get("Response")
-            .and_then(|response| response.as_dictionary())
+            .and_then(Value::as_dictionary)
             .ok_or_else(|| AppTokenRequestError::Structure(response_plist.clone()))?;
 
         let status = response_dict
             .get("Status")
-            .and_then(|status| status.as_dictionary())
+            .and_then(Value::as_dictionary)
             .ok_or_else(|| AppTokenRequestError::Structure(response_plist.clone()))?;
 
         parse_status(status)?;
 
         let encrypted_tokens = response_dict
             .get("et")
-            .and_then(|et| et.as_data())
+            .and_then(Value::as_data)
             .ok_or_else(|| AppTokenRequestError::Structure(response_plist.clone()))?;
 
         if encrypted_tokens.len() < 19 {
@@ -354,57 +341,65 @@ impl<'lt, 'adi> AccountHTTPSession<'lt, 'adi> {
     }
 }
 
-pub(super) fn header_text(
-    headers: &reqwest::header::HeaderMap,
+/// Get a header that must appear at most once.
+fn single_header<'lt>(
+    headers: &'lt HeaderMap,
     name: &'static str,
-) -> Result<Option<String>, ResponseTokenError> {
+) -> Result<Option<&'lt HeaderValue>, ResponseTokenError> {
     let mut values = headers.get_all(name).iter();
-    let value = values
-        .next()
-        .map(|value| {
-            value
-                .to_str()
-                .map(str::to_owned)
-                .map_err(|_| ResponseTokenError::InvalidHeader(name))
-        })
-        .transpose()?;
-    if values.next().is_some() || value.as_ref().is_some_and(String::is_empty) {
-        return Err(ResponseTokenError::InvalidHeader(name));
+    match (values.next(), values.next()) {
+        (value, None) => Ok(value),
+        _ => Err(ResponseTokenError::InvalidHeader(name)),
     }
-    Ok(value)
 }
 
+pub(super) fn header_text(
+    headers: &HeaderMap,
+    name: &'static str,
+) -> Result<Option<String>, ResponseTokenError> {
+    single_header(headers, name)?
+        .map(|value| match value.to_str() {
+            Ok(text) if !text.is_empty() => Ok(text.to_string()),
+            _ => Err(ResponseTokenError::InvalidHeader(name)),
+        })
+        .transpose()
+}
+
+/// Parse a `base64(service:token:duration:issued)` header (seconds, then epoch milliseconds).
 pub(super) fn header_token(
-    value: &reqwest::header::HeaderValue,
+    value: &HeaderValue,
     name: &'static str,
 ) -> Result<(String, RawToken), ResponseTokenError> {
-    use base64::{Engine, prelude::BASE64_STANDARD};
-    let bytes = BASE64_STANDARD
+    let value = BASE64_STANDARD
         .decode(value.as_bytes())
         .map_err(|_| ResponseTokenError::InvalidHeader(name))?;
-    let value = std::str::from_utf8(&bytes).map_err(|_| ResponseTokenError::InvalidHeader(name))?;
-    let fields: Vec<_> = value.split(':').collect();
-    if fields.len() != 4 || fields[0].is_empty() || fields[1].is_empty() {
-        return Err(ResponseTokenError::InvalidHeader(name));
+    let value = String::from_utf8(value).map_err(|_| ResponseTokenError::InvalidHeader(name))?;
+
+    let fields: Vec<&str> = value.split(':').collect();
+    match fields.as_slice() {
+        [service, token, duration, issued] if !service.is_empty() && !token.is_empty() => {
+            let duration: u64 = duration
+                .parse()
+                .map_err(|_| ResponseTokenError::InvalidHeader(name))?;
+            let issued: u64 = issued
+                .parse()
+                .map_err(|_| ResponseTokenError::InvalidHeader(name))?;
+            let expiry_epoch_millis = duration
+                .checked_mul(1000)
+                .and_then(|duration| issued.checked_add(duration))
+                .ok_or(ResponseTokenError::InvalidHeader(name))?;
+
+            Ok((
+                service.to_string(),
+                RawToken {
+                    token: token.to_string(),
+                    duration,
+                    expiry_epoch_millis,
+                },
+            ))
+        }
+        _ => Err(ResponseTokenError::InvalidHeader(name)),
     }
-    let duration: u64 = fields[2]
-        .parse()
-        .map_err(|_| ResponseTokenError::InvalidHeader(name))?;
-    let issued: u64 = fields[3]
-        .parse()
-        .map_err(|_| ResponseTokenError::InvalidHeader(name))?;
-    let expiry_epoch_millis = duration
-        .checked_mul(1000)
-        .and_then(|duration| issued.checked_add(duration))
-        .ok_or(ResponseTokenError::InvalidHeader(name))?;
-    Ok((
-        fields[0].to_owned(),
-        RawToken {
-            token: fields[1].to_owned(),
-            duration,
-            expiry_epoch_millis,
-        },
-    ))
 }
 
 #[derive(Debug, Error)]
@@ -413,4 +408,82 @@ pub enum ResponseTokenError {
     InvalidHeader(&'static str),
     #[error("Duplicate service token in authentication response")]
     DuplicateService,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn encoded(value: impl AsRef<[u8]>) -> HeaderValue {
+        HeaderValue::from_str(&BASE64_STANDARD.encode(value)).unwrap()
+    }
+
+    #[test]
+    fn token_headers_are_parsed() {
+        let (service, token) =
+            header_token(&encoded("com.apple.gs.idms.hb:token:60:1000"), "x").unwrap();
+        assert_eq!(service, "com.apple.gs.idms.hb");
+        assert_eq!(
+            (
+                token.token.as_str(),
+                token.duration,
+                token.expiry_epoch_millis
+            ),
+            ("token", 60, 61000)
+        );
+
+        for invalid in [
+            "service:token:60",
+            ":token:60:1000",
+            "service::60:1000",
+            "service:token:sixty:1000",
+            "service:token:60:1000:extra",
+        ] {
+            assert!(
+                header_token(&encoded(invalid), "x").is_err(),
+                "{invalid} should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn repeated_or_empty_headers_are_rejected() {
+        let name = "x-apple-alternate-id";
+        assert_eq!(
+            AltDsid::from_response_headers(&HeaderMap::new()).unwrap(),
+            None
+        );
+
+        let mut headers = HeaderMap::new();
+        headers.append(name, HeaderValue::from_static("001234"));
+        assert_eq!(
+            AltDsid::from_response_headers(&headers).unwrap(),
+            Some(AltDsid("001234".to_string()))
+        );
+
+        headers.append(name, HeaderValue::from_static("005678"));
+        assert!(AltDsid::from_response_headers(&headers).is_err());
+
+        let mut headers = HeaderMap::new();
+        headers.insert(name, HeaderValue::from_static(""));
+        assert!(AltDsid::from_response_headers(&headers).is_err());
+    }
+
+    #[test]
+    fn master_token_needs_all_three_credentials() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-apple-identity-token", encoded("service:idms:60:1000"));
+        headers.insert("x-apple-session-key", encoded([7u8; 32]));
+        assert!(matches!(
+            MasterToken::from_response_headers(&headers),
+            Err(ResponseTokenError::InvalidHeader(
+                "x-apple-encrypted-session-key"
+            ))
+        ));
+
+        headers.insert("x-apple-encrypted-session-key", encoded("cookie"));
+        let token = MasterToken::from_response_headers(&headers).unwrap();
+        assert_eq!(token.idms_token, IdmsToken("idms".to_string()));
+        assert_eq!(token.session_key.0, [7u8; 32]);
+    }
 }

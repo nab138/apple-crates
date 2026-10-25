@@ -1,5 +1,4 @@
 use adi::proxy::ADIProxy;
-use grandslam::bundle_information::APPLE_TV_BUNDLE_INFORMATION;
 use grandslam::device::Device;
 use grandslam::http_session::AnisetteHTTPSession;
 use grandslam::{AccountHTTPSession, AuthOutcome};
@@ -73,10 +72,9 @@ async fn grandslam_test(
                 let xcode_token = http_session.get_app_token(&master).await?;
                 let xcode_session = XcodeSession::new(http_session, xcode_token);
 
-                let developer =
-                    xcode_session
-                        .perform_developer_action(ViewDeveloperAction {})
-                        .await??;
+                let developer = xcode_session
+                    .perform_developer_action(ViewDeveloperAction {})
+                    .await??;
 
                 println!("{:?}", developer);
             } else {

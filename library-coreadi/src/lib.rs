@@ -4,7 +4,7 @@ pub mod windows;
 use adi::core_adi::{CoreADIADIProxy, CoreADIParameters, CoreADIProxy};
 use dlopen2::symbor::{Library, Symbol};
 
-type CoreADIDispatcherFn = extern "C" fn(u32, *const CoreADIParameters) -> i32;
+type CoreADIDispatcherFn = unsafe extern "C" fn(u32, *const CoreADIParameters) -> i32;
 
 pub struct LibraryCoreADIProxy<'lt>(Symbol<'lt, CoreADIDispatcherFn>);
 
@@ -22,6 +22,6 @@ impl Drop for LibraryCoreADIProxy<'_> {
 
 impl CoreADIProxy for LibraryCoreADIProxy<'_> {
     unsafe fn dispatch(&self, function_code: u32, parameters: *const CoreADIParameters) -> i32 {
-        self.0(function_code, parameters)
+        unsafe { (*self.0)(function_code, parameters) }
     }
 }

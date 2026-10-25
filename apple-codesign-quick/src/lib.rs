@@ -9,7 +9,8 @@ pub mod signature;
 pub use bundle::{Bundle, BundleSigningSettings, CodeResourcesMaps, sign_bundle};
 pub use error::{CodeSignError, Result};
 pub use macho::{
-    DEFAULT_CMS_BLOB_RESERVATION, MachOSigningConfig, sign_macho_data, sign_macho_file,
+    DEFAULT_CMS_BLOB_RESERVATION, MachOSigningConfig, parse_macho_entitlements,
+    read_macho_entitlements, sign_macho_data, sign_macho_file,
 };
 pub use provisioning::ProvisioningProfile;
 pub use rustcrypto_cms::RustCryptoCmsSigner;

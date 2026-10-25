@@ -1,17 +1,28 @@
 use crate::error::{CodeSignError, Result};
-use crate::file_bytes::read_file_bytes;
 use crate::macho::{DEFAULT_CMS_BLOB_RESERVATION, MachOSigningConfig, sign_macho_file};
 use crate::signature::CmsSigner;
-use plist::{Dictionary, Value};
+use code_resources::FileHash;
+use plist::Dictionary;
 use rayon::prelude::*;
-use sha1::Digest as _;
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+
+mod code_resources;
+
+pub use code_resources::CodeResourcesMaps;
 
 const FAIRPLAY_DIR: &str = "SC_Info";
 const CODE_SIGNATURE_DIR: &str = "_CodeSignature";
 const CODE_RESOURCES_FILE: &str = "CodeResources";
+const PROVISIONING_PROFILE_FILE: &str = "embedded.mobileprovision";
+
+// Wherever they are (Frameworks/, PlugIns/, Watch/, AppClips/, Extensions/...), these get their own signature.
+const NESTED_BUNDLE_EXTENSIONS: [&str; 3] = ["app", "appex", "framework"];
+// Real apps nest about four deep (app, Watch app, extension, framework); a crafted IPA shouldn't
+// get to recurse until the stack runs out.
+const MAX_NESTING_DEPTH: usize = 16;
 
 pub struct BundleSigningSettings<'a> {
     pub team_id: String,
@@ -29,7 +40,7 @@ impl<'a> BundleSigningSettings<'a> {
         main_entitlements: Dictionary,
         cms_signer: Option<&'a dyn CmsSigner>,
     ) -> Self {
-        Self {
+        BundleSigningSettings {
             team_id: team_id.into(),
             main_entitlements,
             entitlements_by_bundle_id: BTreeMap::new(),
@@ -37,6 +48,17 @@ impl<'a> BundleSigningSettings<'a> {
             embedded_mobileprovision: None,
             embedded_mobileprovisions_by_bundle_id: BTreeMap::new(),
             cms_blob_reservation: DEFAULT_CMS_BLOB_RESERVATION,
+        }
+    }
+
+    fn macho_config<'b>(
+        &'b self,
+        identifier: &'b str,
+        entitlements: &'b Dictionary,
+    ) -> MachOSigningConfig<'b> {
+        MachOSigningConfig {
+            cms_blob_reservation: self.cms_blob_reservation,
+            ..MachOSigningConfig::new(identifier, &self.team_id, entitlements, self.cms_signer)
         }
     }
 }
@@ -51,23 +73,14 @@ impl Bundle {
     pub fn open(path: impl Into<PathBuf>) -> Result<Self> {
         let path = path.into();
         let info_path = path.join("Info.plist");
-        if !info_path.exists() {
+        reject_symlink(&info_path)?;
+        if !info_path.is_file() {
             return Err(CodeSignError::MissingInfoPlist(info_path));
         }
 
-        let file =
-            fs::File::open(&info_path).map_err(|source| CodeSignError::io(&info_path, source))?;
-        let app_info = match Value::from_reader(file)? {
-            Value::Dictionary(dict) => dict,
-            _ => {
-                return Err(CodeSignError::macho(
-                    &info_path,
-                    "Info.plist is not a dictionary",
-                ));
-            }
-        };
-
-        Ok(Self { path, app_info })
+        let info_data = fs::read(&info_path).map_err(CodeSignError::io(&info_path))?;
+        let app_info = plist::from_bytes(&info_data)?;
+        Ok(Bundle { path, app_info })
     }
 
     pub fn path(&self) -> &Path {
@@ -82,602 +95,432 @@ impl Bundle {
         self.info_string("CFBundleExecutable")
     }
 
+    /// Sign the bundle and every bundle nested in it, innermost first.
     pub fn sign(&mut self, settings: &BundleSigningSettings<'_>) -> Result<CodeResourcesMaps> {
-        self.sign_inner(settings, true)
+        self.sign_base(settings, 0)
     }
 
-    fn sign_inner(
-        &mut self,
+    fn sign_base(
+        &self,
         settings: &BundleSigningSettings<'_>,
-        is_root: bool,
+        depth: usize,
     ) -> Result<CodeResourcesMaps> {
-        remove_fairplay_dir(&self.path)?;
+        if depth > MAX_NESTING_DEPTH {
+            return Err(CodeSignError::InvalidBundlePath(self.path.clone()));
+        }
+        let is_root = depth == 0;
+        let bundle_id = self.bundle_identifier()?;
+        let executable_path = bundle_file(&self.path, self.executable_name()?)?;
 
-        let bundle_id = self.bundle_identifier()?.to_string();
-        let executable = self.executable_name()?.to_string();
-        let sub_bundles = self.sub_bundles()?;
-        let sub_bundles_for_hashing = sub_bundles.clone();
+        // Decrypted App Store apps still carry their FairPlay files, which are not ours to seal.
+        let fairplay_dir = self.path.join(FAIRPLAY_DIR);
+        if fairplay_dir.exists() {
+            fs::remove_dir_all(&fairplay_dir).map_err(CodeSignError::io(&fairplay_dir))?;
+        }
 
         let code_signature_dir = self.path.join(CODE_SIGNATURE_DIR);
-        fs::create_dir_all(&code_signature_dir)
-            .map_err(|source| CodeSignError::io(&code_signature_dir, source))?;
-
+        reject_symlink(&code_signature_dir)?;
+        fs::create_dir_all(&code_signature_dir).map_err(CodeSignError::io(&code_signature_dir))?;
         let code_resources_path = code_signature_dir.join(CODE_RESOURCES_FILE);
         if code_resources_path.exists() {
             fs::remove_file(&code_resources_path)
-                .map_err(|source| CodeSignError::io(&code_resources_path, source))?;
+                .map_err(CodeSignError::io(&code_resources_path))?;
         }
 
-        let info_data = encode_binary_plist(&self.app_info)?;
-        let info_path = self.path.join("Info.plist");
-        fs::write(&info_path, &info_data)
-            .map_err(|source| CodeSignError::io(&info_path, source))?;
+        let info_plist = {
+            let mut data = Vec::new();
+            plist::to_writer_binary(&mut data, &self.app_info)?;
+            data
+        };
+        write_file(&self.path.join("Info.plist"), &info_plist)?;
+
         let mobileprovision = settings
             .embedded_mobileprovisions_by_bundle_id
-            .get(&bundle_id)
+            .get(bundle_id)
             .copied()
-            .or_else(|| {
-                if is_root {
-                    settings.embedded_mobileprovision
-                } else {
-                    None
-                }
-            });
+            .or(settings.embedded_mobileprovision.filter(|_| is_root));
         if let Some(mobileprovision) = mobileprovision {
-            let profile_path = self.path.join("embedded.mobileprovision");
-            fs::write(&profile_path, mobileprovision)
-                .map_err(|source| CodeSignError::io(&profile_path, source))?;
+            write_file(&self.path.join(PROVISIONING_PROFILE_FILE), mobileprovision)?;
         }
 
-        let (sub_results, bundle_files) = rayon::join(
-            || sign_sub_bundles(&self.path, sub_bundles, settings),
-            || collect_own_bundle_files(&self.path, &executable, &sub_bundles_for_hashing),
+        let contents = BundleContents::collect(&self.path, &executable_path)?;
+        let (nested, resources): (Result<Vec<_>>, Result<Vec<_>>) = rayon::join(
+            || {
+                contents
+                    .nested
+                    .par_iter()
+                    .map(|nested| nested.sign_base(settings, depth + 1))
+                    .collect()
+            },
+            || {
+                sign_libraries(&contents.libraries, settings)?;
+                contents
+                    .resources
+                    .par_iter()
+                    .map(|path| FileHash::of_file(&self.path, path))
+                    .collect()
+            },
         );
-        let sub_results = sub_results?;
-        let bundle_files = bundle_files?;
-        sign_libraries(&bundle_files.libraries, settings)?;
-        let resource_hashes = hash_resource_files(&self.path, &bundle_files.resource_files)?;
 
-        let mut maps = CodeResourcesMaps::default();
-
-        for sub in &sub_results {
-            merge_sub_bundle_resources(&mut maps, &self.path, sub)?;
+        let mut code_resources = CodeResourcesMaps::default();
+        for (bundle, nested) in contents.nested.iter().zip(nested?) {
+            code_resources.insert_nested(
+                &self.path,
+                &bundle.path,
+                bundle.executable_name()?,
+                nested,
+            )?;
+        }
+        for hash in resources? {
+            code_resources.insert_hash(hash);
         }
 
-        for hash in resource_hashes {
-            maps.insert_hash(hash);
-        }
+        let code_resources_data = code_resources.encode()?;
+        write_file(&code_resources_path, &code_resources_data)?;
 
-        let code_resources = encode_code_resources(&maps)?;
-        fs::write(&code_resources_path, &code_resources)
-            .map_err(|source| CodeSignError::io(&code_resources_path, source))?;
-
-        let empty_entitlements = Dictionary::new();
-        let bundle_entitlements = settings
+        let no_entitlements = Dictionary::new();
+        let entitlements = settings
             .entitlements_by_bundle_id
-            .get(&bundle_id)
-            .or_else(|| is_root.then_some(&settings.main_entitlements))
-            .unwrap_or(&empty_entitlements);
+            .get(bundle_id)
+            .or(is_root.then_some(&settings.main_entitlements))
+            .unwrap_or(&no_entitlements);
+        let config = MachOSigningConfig {
+            info_plist: Some(&info_plist),
+            code_resources: Some(&code_resources_data),
+            ..settings.macho_config(bundle_id, entitlements)
+        };
+        sign_macho_file(&executable_path, &config)?;
 
-        let mut config = MachOSigningConfig::new(
-            &bundle_id,
-            &settings.team_id,
-            bundle_entitlements,
-            settings.cms_signer,
-        );
-        config.cms_blob_reservation = settings.cms_blob_reservation;
-        config.info_plist = Some(&info_data);
-        config.code_resources = Some(&code_resources);
-        sign_macho_file(&self.path.join(&executable), &config)?;
-
-        Ok(maps)
+        Ok(code_resources)
     }
 
     fn info_string(&self, key: &'static str) -> Result<&str> {
         self.app_info
             .get(key)
-            .and_then(Value::as_string)
+            .and_then(plist::Value::as_string)
             .ok_or(CodeSignError::MissingInfoString(key))
     }
-
-    fn sub_bundles(&self) -> Result<Vec<PathBuf>> {
-        let mut bundles = Vec::new();
-        for folder in ["Frameworks", "PlugIns"] {
-            let dir = self.path.join(folder);
-            if !dir.exists() {
-                continue;
-            }
-
-            for entry in fs::read_dir(&dir).map_err(|source| CodeSignError::io(&dir, source))? {
-                let entry = entry.map_err(|source| CodeSignError::io(&dir, source))?;
-                let path = entry.path();
-                if entry
-                    .file_type()
-                    .map_err(|source| CodeSignError::io(&path, source))?
-                    .is_dir()
-                    && path.join("Info.plist").exists()
-                {
-                    bundles.push(path);
-                }
-            }
-        }
-        bundles.sort();
-        Ok(bundles)
-    }
-}
-
-#[derive(Debug)]
-struct SubBundleResult {
-    path: PathBuf,
-    relative_root: String,
-    executable: String,
-    resources: CodeResourcesMaps,
-}
-
-#[derive(Clone, Debug)]
-struct FileHash {
-    relative_path: String,
-    sha1: [u8; 20],
-    sha256: [u8; 32],
-    optional: bool,
-}
-
-#[derive(Debug)]
-struct BundleFiles {
-    resource_files: Vec<PathBuf>,
-    libraries: Vec<PathBuf>,
-}
-
-fn merge_sub_bundle_resources(
-    maps: &mut CodeResourcesMaps,
-    parent_path: &Path,
-    sub: &SubBundleResult,
-) -> Result<()> {
-    maps.merge_rerooted(&sub.relative_root, &sub.resources);
-    maps.insert_hash(hash_bundle_file(
-        parent_path,
-        &sub.path.join(&sub.executable),
-    )?);
-    maps.insert_hash(hash_bundle_file(
-        parent_path,
-        &sub.path.join(CODE_SIGNATURE_DIR).join(CODE_RESOURCES_FILE),
-    )?);
-    Ok(())
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct CodeResourcesMaps {
-    pub files: Dictionary,
-    pub files2: Dictionary,
-    hashes: Vec<FileHash>,
-}
-
-impl CodeResourcesMaps {
-    fn insert_hash(&mut self, hash: FileHash) {
-        self.hashes.push(hash.clone());
-        let sha1 = hash.sha1.to_vec();
-        if !omit_from_files(&hash.relative_path) {
-            if hash.optional {
-                let mut file = Dictionary::new();
-                file.insert("hash".to_string(), Value::Data(sha1.clone()));
-                file.insert("optional".to_string(), Value::Boolean(true));
-                self.files
-                    .insert(hash.relative_path.clone(), Value::Dictionary(file));
-            } else {
-                self.files
-                    .insert(hash.relative_path.clone(), Value::Data(sha1.clone()));
-            }
-        }
-
-        if !omit_from_files2(&hash.relative_path) {
-            let mut file2 = Dictionary::new();
-            file2.insert("hash".to_string(), Value::Data(sha1));
-            file2.insert("hash2".to_string(), Value::Data(hash.sha256.to_vec()));
-            if hash.optional {
-                file2.insert("optional".to_string(), Value::Boolean(true));
-            }
-            self.files2
-                .insert(hash.relative_path, Value::Dictionary(file2));
-        }
-    }
-
-    fn merge_rerooted(&mut self, root: &str, other: &Self) {
-        for hash in &other.hashes {
-            let mut hash = hash.clone();
-            hash.relative_path = join_relative(root, &hash.relative_path);
-            self.insert_hash(hash);
-        }
-    }
-}
-
-fn omit_from_files(relative_path: &str) -> bool {
-    relative_path.ends_with(".lproj/locversion.plist")
-}
-
-fn omit_from_files2(relative_path: &str) -> bool {
-    omit_from_files(relative_path)
-        || relative_path == "Info.plist"
-        || relative_path == "PkgInfo"
-        || relative_path == ".DS_Store"
-        || relative_path.ends_with("/.DS_Store")
 }
 
 pub fn sign_bundle(path: impl Into<PathBuf>, settings: &BundleSigningSettings<'_>) -> Result<()> {
-    let mut bundle = Bundle::open(path)?;
-    bundle.sign(settings)?;
+    Bundle::open(path)?.sign(settings)?;
     Ok(())
 }
 
-fn sign_sub_bundles(
-    root_path: &Path,
-    sub_bundles: Vec<PathBuf>,
-    settings: &BundleSigningSettings<'_>,
-) -> Result<Vec<SubBundleResult>> {
-    sub_bundles
-        .into_par_iter()
-        .map(|path| {
-            let mut bundle = Bundle::open(&path)?;
-            let result = bundle.sign_inner(settings, false)?;
-            let relative_root = relative_path_string(root_path, &path)?;
-            let executable = bundle.executable_name()?.to_string();
-            Ok(SubBundleResult {
-                path,
-                relative_root,
-                executable,
-                resources: result,
-            })
-        })
-        .collect()
+/// What a bundle signs and seals besides its main executable, each list sorted by path.
+#[derive(Debug, Default)]
+struct BundleContents {
+    nested: Vec<Bundle>,
+    libraries: Vec<PathBuf>,
+    resources: Vec<PathBuf>,
 }
 
-fn collect_own_bundle_files(
-    bundle_path: &Path,
-    executable: &str,
-    sub_bundles: &[PathBuf],
-) -> Result<BundleFiles> {
-    let mut resource_files = Vec::new();
-    let mut libraries = Vec::new();
+impl BundleContents {
+    fn collect(bundle_path: &Path, executable_path: &Path) -> Result<Self> {
+        let code_signature_dir = bundle_path.join(CODE_SIGNATURE_DIR);
 
-    walk_files_pruned(
-        bundle_path,
-        &mut |dir| !sub_bundles.iter().any(|sub_bundle| sub_bundle == dir),
-        &mut |path| {
-            let relative = relative_path_string(bundle_path, path)?;
-            if path.extension().and_then(|value| value.to_str()) == Some("dylib") {
-                libraries.push(path.to_path_buf());
+        let mut contents = BundleContents::default();
+        let mut directories = vec![bundle_path.to_path_buf()];
+        while let Some(directory) = directories.pop() {
+            for entry in fs::read_dir(&directory).map_err(CodeSignError::io(&directory))? {
+                let entry = entry.map_err(CodeSignError::io(&directory))?;
+                let path = entry.path();
+                let file_type = entry.file_type().map_err(CodeSignError::io(&path))?;
+
+                // Symbolic links are neither, and are skipped.
+                if file_type.is_dir() {
+                    match nested_bundle(&path) {
+                        Some(bundle) => contents.nested.push(bundle),
+                        None if path != code_signature_dir => directories.push(path),
+                        None => {}
+                    }
+                } else if file_type.is_file() && path != executable_path {
+                    if path.extension() == Some(OsStr::new("dylib")) {
+                        contents.libraries.push(path.clone());
+                    }
+                    contents.resources.push(path);
+                }
             }
-            if should_hash_resource(&relative, executable) {
-                resource_files.push(path.to_path_buf());
-            }
-            Ok(())
-        },
-    )?;
+        }
 
-    resource_files.sort();
-    libraries.sort();
+        contents
+            .nested
+            .sort_by(|left, right| left.path.cmp(&right.path));
+        contents.libraries.sort();
+        contents.resources.sort();
+        Ok(contents)
+    }
+}
 
-    Ok(BundleFiles {
-        resource_files,
-        libraries,
-    })
+/// Open `path` if it is a nested bundle with code. Anything else, resource-only bundles and Info.plists
+/// we can't make sense of included, is sealed as plain files.
+fn nested_bundle(path: &Path) -> Option<Bundle> {
+    let has_bundle_extension = path
+        .extension()
+        .and_then(OsStr::to_str)
+        .is_some_and(|extension| {
+            NESTED_BUNDLE_EXTENSIONS
+                .iter()
+                .any(|candidate| extension.eq_ignore_ascii_case(candidate))
+        });
+
+    has_bundle_extension
+        .then(|| Bundle::open(path).ok())
+        .flatten()
+        .filter(|bundle| bundle.bundle_identifier().is_ok() && bundle.executable_name().is_ok())
 }
 
 fn sign_libraries(libraries: &[PathBuf], settings: &BundleSigningSettings<'_>) -> Result<()> {
-    libraries
-        .par_iter()
-        .map(|path| {
-            let identifier = path
-                .file_name()
-                .and_then(|value| value.to_str())
-                .ok_or_else(|| CodeSignError::InvalidBundlePath(path.clone()))?;
-            let entitlements = Dictionary::new();
-            let mut config = MachOSigningConfig::new(
-                identifier,
-                &settings.team_id,
-                &entitlements,
-                settings.cms_signer,
-            );
-            config.cms_blob_reservation = settings.cms_blob_reservation;
-            sign_macho_file(path, &config)
-        })
-        .collect::<Result<Vec<_>>>()?;
-    Ok(())
-}
-
-fn hash_resource_files(bundle_path: &Path, resource_files: &[PathBuf]) -> Result<Vec<FileHash>> {
-    resource_files
-        .par_iter()
-        .map(|path| hash_bundle_file(bundle_path, path))
-        .collect()
-}
-
-fn remove_fairplay_dir(bundle_path: &Path) -> Result<()> {
-    let fairplay_path = bundle_path.join(FAIRPLAY_DIR);
-    if fairplay_path.exists() {
-        fs::remove_dir_all(&fairplay_path)
-            .map_err(|source| CodeSignError::io(&fairplay_path, source))?;
-    }
-    Ok(())
-}
-
-fn walk_files_pruned(
-    root: &Path,
-    should_descend: &mut impl FnMut(&Path) -> bool,
-    visitor: &mut impl FnMut(&Path) -> Result<()>,
-) -> Result<()> {
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        for entry in fs::read_dir(&dir).map_err(|source| CodeSignError::io(&dir, source))? {
-            let entry = entry.map_err(|source| CodeSignError::io(&dir, source))?;
-            let path = entry.path();
-            let file_type = entry
-                .file_type()
-                .map_err(|source| CodeSignError::io(&path, source))?;
-            if file_type.is_dir() && should_descend(&path) {
-                stack.push(path);
-            } else if file_type.is_file() {
-                visitor(&path)?;
-            }
-        }
-    }
-    Ok(())
-}
-
-fn should_hash_resource(relative: &str, executable: &str) -> bool {
-    if relative == executable || relative.starts_with(FAIRPLAY_DIR) {
-        return false;
-    }
-
-    for nested_root in ["Frameworks/", "PlugIns/"] {
-        if let Some(rest) = relative.strip_prefix(nested_root)
-            && rest.contains('/')
-        {
-            return false;
-        }
-    }
-
-    true
-}
-
-fn hash_bundle_file(bundle_path: &Path, path: &Path) -> Result<FileHash> {
-    let relative_path = relative_path_string(bundle_path, path)?;
-    let data = read_file_bytes(path)?;
-    let (sha1, sha256) = hash_file_data(data.as_slice());
-    Ok(FileHash {
-        optional: relative_path.contains(".lproj"),
-        relative_path,
-        sha1,
-        sha256,
+    let no_entitlements = Dictionary::new();
+    libraries.par_iter().try_for_each(|path| {
+        let identifier = path
+            .file_name()
+            .and_then(OsStr::to_str)
+            .ok_or_else(|| CodeSignError::InvalidBundlePath(path.clone()))?;
+        sign_macho_file(path, &settings.macho_config(identifier, &no_entitlements))
     })
 }
 
-fn hash_file_data(data: &[u8]) -> ([u8; 20], [u8; 32]) {
-    if data.len() >= 1024 * 1024 {
-        rayon::join(
-            || sha1::Sha1::digest(data).into(),
-            || sha2::Sha256::digest(data).into(),
-        )
+/// `name` in the bundle, as long as it doesn't lead out of it: Info.plist comes from the IPA.
+fn bundle_file(bundle_path: &Path, name: &str) -> Result<PathBuf> {
+    let path = bundle_path.join(name);
+    let mut components = Path::new(name).components();
+    match (components.next(), components.next()) {
+        (Some(Component::Normal(_)), None) => reject_symlink(&path).map(|()| path),
+        _ => Err(CodeSignError::InvalidBundlePath(path)),
+    }
+}
+
+// Same thing for symbolic links: we never write through them.
+fn reject_symlink(path: &Path) -> Result<()> {
+    if path.is_symlink() {
+        Err(CodeSignError::InvalidBundlePath(path.to_path_buf()))
     } else {
-        (
-            sha1::Sha1::digest(data).into(),
-            sha2::Sha256::digest(data).into(),
-        )
+        Ok(())
     }
 }
 
-fn encode_code_resources(maps: &CodeResourcesMaps) -> Result<Vec<u8>> {
-    let mut code_resources = Dictionary::new();
-    code_resources.insert("files".to_string(), Value::Dictionary(maps.files.clone()));
-    code_resources.insert("files2".to_string(), Value::Dictionary(maps.files2.clone()));
-    code_resources.insert("rules".to_string(), rules());
-    code_resources.insert("rules2".to_string(), rules2());
-
-    let mut data = Vec::new();
-    plist::to_writer_xml(&mut data, &Value::Dictionary(code_resources))?;
-    Ok(data)
-}
-
-fn rules() -> Value {
-    let mut rules = Dictionary::new();
-    rules.insert("^.*".to_string(), Value::Boolean(true));
-    rules.insert(
-        "^.*\\.lproj/".to_string(),
-        weighted_rule([("optional", Value::Boolean(true))], 1000.0),
-    );
-    rules.insert(
-        "^.*\\.lproj/locversion.plist$".to_string(),
-        weighted_rule([("omit", Value::Boolean(true))], 1100.0),
-    );
-    rules.insert("^Base\\.lproj/".to_string(), weight_only_rule(1010.0));
-    rules.insert("^version.plist$".to_string(), Value::Boolean(true));
-    Value::Dictionary(rules)
-}
-
-fn rules2() -> Value {
-    let mut rules = Dictionary::new();
-    rules.insert(".*\\.dSYM($|/)".to_string(), weight_only_rule(11.0));
-    rules.insert(
-        "^(.*/)?\\.DS_Store$".to_string(),
-        weighted_rule([("omit", Value::Boolean(true))], 2000.0),
-    );
-    rules.insert("^.*".to_string(), Value::Boolean(true));
-    rules.insert(
-        "^.*\\.lproj/".to_string(),
-        weighted_rule([("optional", Value::Boolean(true))], 1000.0),
-    );
-    rules.insert(
-        "^.*\\.lproj/locversion.plist$".to_string(),
-        weighted_rule([("omit", Value::Boolean(true))], 1100.0),
-    );
-    rules.insert("^Base\\.lproj/".to_string(), weight_only_rule(1010.0));
-    rules.insert(
-        "^Info\\.plist$".to_string(),
-        weighted_rule([("omit", Value::Boolean(true))], 20.0),
-    );
-    rules.insert(
-        "^PkgInfo$".to_string(),
-        weighted_rule([("omit", Value::Boolean(true))], 20.0),
-    );
-    rules.insert(
-        "^embedded\\.provisionprofile$".to_string(),
-        weight_only_rule(20.0),
-    );
-    rules.insert("^version\\.plist$".to_string(), weight_only_rule(20.0));
-    Value::Dictionary(rules)
-}
-
-fn weighted_rule<const N: usize>(entries: [(&str, Value); N], weight: f64) -> Value {
-    let mut dict = Dictionary::new();
-    for (key, value) in entries {
-        dict.insert(key.to_string(), value);
-    }
-    dict.insert("weight".to_string(), Value::Real(weight));
-    Value::Dictionary(dict)
-}
-
-fn weight_only_rule(weight: f64) -> Value {
-    weighted_rule::<0>([], weight)
-}
-
-fn encode_binary_plist(dict: &Dictionary) -> Result<Vec<u8>> {
-    let mut data = Vec::new();
-    plist::to_writer_binary(&mut data, &Value::Dictionary(dict.clone()))?;
-    Ok(data)
-}
-
-fn relative_path_string(root: &Path, path: &Path) -> Result<String> {
-    let relative = path
-        .strip_prefix(root)
-        .map_err(|_| CodeSignError::InvalidBundlePath(path.to_path_buf()))?;
-    path_to_forward_slashes(relative)
-}
-
-fn path_to_forward_slashes(path: &Path) -> Result<String> {
-    let mut parts = Vec::new();
-    for component in path.components() {
-        parts.push(
-            component
-                .as_os_str()
-                .to_str()
-                .ok_or_else(|| CodeSignError::InvalidBundlePath(path.to_path_buf()))?,
-        );
-    }
-    Ok(parts.join("/"))
-}
-
-fn join_relative(root: &str, child: &str) -> String {
-    if root.is_empty() {
-        child.to_string()
-    } else if child.is_empty() {
-        root.to_string()
-    } else {
-        format!("{root}/{child}")
-    }
+fn write_file(path: &Path, data: &[u8]) -> Result<()> {
+    reject_symlink(path)?;
+    fs::write(path, data).map_err(CodeSignError::io(path))
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use crate::macho::{parse_macho_entitlements, tests::test_macho};
+    use plist::Value;
+    use sha1::Digest as _;
 
-    fn test_hash(relative_path: &str) -> FileHash {
-        FileHash {
-            relative_path: relative_path.to_string(),
-            sha1: [1; 20],
-            sha256: [2; 32],
-            optional: false,
+    pub(crate) fn test_dir(name: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("The clock should be after 1970.")
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "apple-codesign-{name}-{}-{nanos}",
+            std::process::id()
+        ))
+    }
+
+    fn write_bundle(path: &Path, bundle_id: &str, executable: Option<&str>) {
+        fs::create_dir_all(path).unwrap();
+        let mut info = Dictionary::from_iter([("CFBundleIdentifier", bundle_id)]);
+        if let Some(executable) = executable {
+            info.insert("CFBundleExecutable".to_string(), executable.into());
+            fs::write(path.join(executable), test_macho()).unwrap();
         }
+        plist::to_file_xml(path.join("Info.plist"), &info).unwrap();
+    }
+
+    fn entitlements(bundle_id: &str) -> Dictionary {
+        Dictionary::from_iter([("application-identifier", format!("TEAMID.{bundle_id}"))])
+    }
+
+    /// Nested bundles in the order `Bundle::sign` finishes them: children before their parent.
+    fn signing_order(bundle: &Bundle) -> Vec<PathBuf> {
+        let executable_path = bundle.path.join(bundle.executable_name().unwrap());
+        let contents = BundleContents::collect(&bundle.path, &executable_path).unwrap();
+        contents
+            .nested
+            .iter()
+            .flat_map(|nested| {
+                let mut order = signing_order(nested);
+                order.push(nested.path.clone());
+                order
+            })
+            .collect()
     }
 
     #[test]
-    fn files2_omits_only_the_current_bundles_info_and_pkginfo() {
-        let mut child = CodeResourcesMaps::default();
-        child.insert_hash(test_hash("Info.plist"));
-        child.insert_hash(test_hash("PkgInfo"));
-
-        assert!(child.files.contains_key("Info.plist"));
-        assert!(!child.files2.contains_key("Info.plist"));
-        assert!(!child.files2.contains_key("PkgInfo"));
-
-        let mut parent = CodeResourcesMaps::default();
-        parent.merge_rerooted("PlugIns/Widget.appex", &child);
-
-        assert!(
-            parent
-                .files2
-                .contains_key("PlugIns/Widget.appex/Info.plist")
+    fn nested_bundles_are_signed_innermost_first() {
+        let root = test_dir("nested-bundles");
+        let nested = [
+            (
+                "AppClips/Clip.app/Frameworks/ClipKit.framework",
+                "com.example.app.Clip.ClipKit",
+                "ClipKit",
+            ),
+            ("AppClips/Clip.app", "com.example.app.Clip", "Clip"),
+            ("Extensions/Kit.appex", "com.example.app.Kit", "Kit"),
+            (
+                "Frameworks/Shared.framework",
+                "com.example.Shared",
+                "Shared",
+            ),
+            ("PlugIns/Widget.appex", "com.example.app.Widget", "Widget"),
+            (
+                "Watch/Watch.app/PlugIns/Watch Extension.appex/Frameworks/WatchKit.framework",
+                "com.example.WatchKit",
+                "WatchKit",
+            ),
+            (
+                "Watch/Watch.app/PlugIns/Watch Extension.appex",
+                "com.example.app.watchkitapp.watchkitextension",
+                "Watch Extension",
+            ),
+            ("Watch/Watch.app", "com.example.app.watchkitapp", "Watch"),
+        ];
+        write_bundle(&root, "com.example.app", Some("App"));
+        for (path, bundle_id, executable) in nested {
+            write_bundle(&root.join(path), bundle_id, Some(executable));
+        }
+        // A resource bundle and a loose library are sealed by their parent, not signed on their own.
+        write_bundle(
+            &root.join("Resources.bundle"),
+            "com.example.app.resources",
+            None,
         );
-        assert!(parent.files2.contains_key("PlugIns/Widget.appex/PkgInfo"));
+        write_bundle(
+            &root.join("Frameworks/Codeless.framework"),
+            "com.example.codeless",
+            None,
+        );
+        let broken = root.join("Resources.bundle/Broken.framework");
+        fs::create_dir_all(&broken).unwrap();
+        fs::write(broken.join("Info.plist"), b"not a property list").unwrap();
+        fs::write(root.join("Frameworks/libPatch.dylib"), test_macho()).unwrap();
+
+        let bundle = Bundle::open(&root).unwrap();
+        let expected_order: Vec<PathBuf> =
+            nested.iter().map(|(path, ..)| root.join(path)).collect();
+        assert_eq!(signing_order(&bundle), expected_order);
+
+        let mut settings =
+            BundleSigningSettings::new("TEAMID", entitlements("com.example.app"), None);
+        settings.entitlements_by_bundle_id = nested
+            .iter()
+            .map(|(_, bundle_id, _)| (bundle_id.to_string(), entitlements(bundle_id)))
+            .collect();
+        Bundle::open(&root).unwrap().sign(&settings).unwrap();
+
+        let all_bundles = nested
+            .iter()
+            .map(|(path, bundle_id, executable)| (root.join(path), *bundle_id, *executable))
+            .chain([(root.clone(), "com.example.app", "App")]);
+        for (path, bundle_id, executable) in all_bundles {
+            let executable = path.join(executable);
+            let embedded =
+                parse_macho_entitlements(&executable, &fs::read(&executable).unwrap()).unwrap();
+            assert_eq!(
+                embedded,
+                Some(entitlements(bundle_id)),
+                "{bundle_id} has the wrong entitlements."
+            );
+
+            // Every enclosing bundle sealed the final, signed executable: it was signed before them.
+            let signed_sha256 = sha2::Sha256::digest(fs::read(&executable).unwrap()).to_vec();
+            for parent in path
+                .ancestors()
+                .skip(1)
+                .filter(|parent| parent.starts_with(&root))
+            {
+                let sealed_path = parent.join(CODE_SIGNATURE_DIR).join(CODE_RESOURCES_FILE);
+                if !sealed_path.exists() {
+                    continue;
+                }
+                let sealed: Dictionary = plist::from_file(&sealed_path).unwrap();
+                let relative = code_resources::relative_path(parent, &executable).unwrap();
+                let hash2 = sealed["files2"]
+                    .as_dictionary()
+                    .and_then(|files2| files2.get(&relative))
+                    .and_then(Value::as_dictionary)
+                    .and_then(|entry| entry.get("hash2"))
+                    .and_then(Value::as_data);
+                assert_eq!(
+                    hash2,
+                    Some(signed_sha256.as_slice()),
+                    "{relative} is not sealed by {}.",
+                    parent.display()
+                );
+            }
+        }
+
+        let sealed: Dictionary =
+            plist::from_file(root.join("_CodeSignature/CodeResources")).unwrap();
+        let files2 = sealed["files2"].as_dictionary().unwrap();
+        assert!(files2.contains_key("Resources.bundle/Info.plist"));
+        assert!(files2.contains_key("Frameworks/Codeless.framework/Info.plist"));
+        assert!(files2.contains_key("Resources.bundle/Broken.framework/Info.plist"));
+        assert!(files2.contains_key("Frameworks/libPatch.dylib"));
+        assert!(
+            parse_macho_entitlements(
+                Path::new("libPatch.dylib"),
+                &fs::read(root.join("Frameworks/libPatch.dylib")).unwrap()
+            )
+            .unwrap()
+            .is_some()
+        );
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn executables_and_symlinks_cannot_lead_out_of_the_bundle() {
+        let root = test_dir("escapes");
+        write_bundle(&root, "com.example.app", Some("App"));
+        let mut info: Dictionary = plist::from_file(root.join("Info.plist")).unwrap();
+        info.insert("CFBundleExecutable".to_string(), "../App".into());
+        plist::to_file_xml(root.join("Info.plist"), &info).unwrap();
+
+        let settings = BundleSigningSettings::new("TEAMID", Dictionary::new(), None);
+        let error = Bundle::open(&root).unwrap().sign(&settings).unwrap_err();
+        assert!(matches!(error, CodeSignError::InvalidBundlePath(_)));
+
+        info.insert("CFBundleExecutable".to_string(), "App".into());
+        plist::to_file_xml(root.join("Info.plist"), &info).unwrap();
+        let outside = test_dir("escapes-outside");
+        fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join(CODE_SIGNATURE_DIR)).unwrap();
+        let error = Bundle::open(&root).unwrap().sign(&settings).unwrap_err();
+        assert!(matches!(error, CodeSignError::InvalidBundlePath(_)));
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+
+        fs::remove_file(root.join(CODE_SIGNATURE_DIR)).unwrap();
+        fs::rename(root.join("Info.plist"), outside.join("Info.plist")).unwrap();
+        std::os::unix::fs::symlink(outside.join("Info.plist"), root.join("Info.plist")).unwrap();
+        let error = Bundle::open(&root).unwrap_err();
+        assert!(matches!(error, CodeSignError::InvalidBundlePath(_)));
+
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(outside).unwrap();
     }
 
     #[test]
     fn direct_dylibs_are_hashed_from_their_final_signed_contents() {
-        let test_root = std::env::temp_dir().join(format!(
-            "apple-codesign-dylib-resources-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let test_root = test_dir("dylib-resources");
         let dylib = test_root.join("Frameworks/Patch.dylib");
         fs::create_dir_all(dylib.parent().unwrap()).unwrap();
         fs::write(&dylib, b"unsigned").unwrap();
 
-        let bundle_files = collect_own_bundle_files(&test_root, "Main", &[]).unwrap();
-        assert_eq!(bundle_files.libraries, vec![dylib.clone()]);
-        assert_eq!(bundle_files.resource_files, vec![dylib.clone()]);
+        let contents = BundleContents::collect(&test_root, &test_root.join("Main")).unwrap();
+        assert_eq!(contents.libraries, vec![dylib.clone()]);
+        assert_eq!(contents.resources, vec![dylib.clone()]);
 
         fs::write(&dylib, b"signed").unwrap();
-        let hashes = hash_resource_files(&test_root, &bundle_files.resource_files).unwrap();
+        let hash = FileHash::of_file(&test_root, &contents.resources[0]).unwrap();
         let expected_sha256: [u8; 32] = sha2::Sha256::digest(b"signed").into();
-        assert_eq!(hashes[0].sha256, expected_sha256);
-
-        fs::remove_dir_all(test_root).unwrap();
-    }
-
-    #[test]
-    fn parent_seals_nested_bundle_code_resources() {
-        let test_root = std::env::temp_dir().join(format!(
-            "apple-codesign-nested-resources-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let child_path = test_root.join("Frameworks/Example.framework");
-        let signature_path = child_path.join(CODE_SIGNATURE_DIR);
-        fs::create_dir_all(&signature_path).unwrap();
-        fs::write(child_path.join("Example"), b"executable").unwrap();
-        fs::write(signature_path.join(CODE_RESOURCES_FILE), b"resources").unwrap();
-
-        let mut child_resources = CodeResourcesMaps::default();
-        child_resources.insert_hash(test_hash("Resource.txt"));
-        let child = SubBundleResult {
-            path: child_path,
-            relative_root: "Frameworks/Example.framework".to_string(),
-            executable: "Example".to_string(),
-            resources: child_resources,
-        };
-        let mut parent = CodeResourcesMaps::default();
-
-        merge_sub_bundle_resources(&mut parent, &test_root, &child).unwrap();
-
-        assert!(
-            parent
-                .files2
-                .contains_key("Frameworks/Example.framework/Resource.txt")
-        );
-        assert!(
-            parent
-                .files2
-                .contains_key("Frameworks/Example.framework/Example")
-        );
-        assert!(
-            parent
-                .files2
-                .contains_key("Frameworks/Example.framework/_CodeSignature/CodeResources")
-        );
+        assert_eq!(hash.sha256, expected_sha256);
 
         fs::remove_dir_all(test_root).unwrap();
     }

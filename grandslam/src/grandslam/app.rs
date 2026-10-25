@@ -1,10 +1,12 @@
 use super::account::{AccountHTTPSession, ResponseTokenError, header_token};
 use adi::proxy::ADIResult;
 use plist::Dictionary;
+use plist_macros::dict;
+use reqwest::header::HeaderMap;
 use reqwest::{Method, RequestBuilder};
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Deserialize, Serialize, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Token<T: AppToken> {
     pub duration: u64,
     // #[serde(rename = "cts")]
@@ -15,7 +17,7 @@ pub struct Token<T: AppToken> {
 }
 
 /// An app token for a service identifier supplied at runtime.
-#[derive(Debug, Deserialize, Serialize, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RawToken {
     pub duration: u64,
     #[serde(rename = "expiry")]
@@ -42,14 +44,12 @@ pub struct TokenBag(pub(super) Dictionary);
 
 impl TokenBag {
     /// Extract app and heartbeat tokens. Missing headers produce an empty bag.
-    pub fn from_response_headers(
-        headers: &reqwest::header::HeaderMap,
-    ) -> Result<Self, ResponseTokenError> {
+    pub fn from_response_headers(headers: &HeaderMap) -> Result<Self, ResponseTokenError> {
         let mut tokens = Dictionary::new();
         for name in ["x-apple-gs-token", "x-apple-hb-token"] {
             for value in headers.get_all(name) {
                 let (service, token) = header_token(value, name)?;
-                let value = plist_macros::dict! {
+                let value = dict! {
                     "token": token.token,
                     "duration": token.duration,
                     "expiry": token.expiry_epoch_millis,

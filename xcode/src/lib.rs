@@ -11,6 +11,7 @@ use std::fmt::Display;
 use thiserror::Error;
 
 pub mod downloads;
+pub mod v1;
 
 /// From Xcode 16.4
 pub const XCODE_BUNDLE_INFORMATION: BundleInformation = BundleInformation {
@@ -21,6 +22,7 @@ pub const XCODE_BUNDLE_INFORMATION: BundleInformation = BundleInformation {
 
 const CLIENT_ID: &str = "XABBG36SBA";
 const PROTOCOL_VERSION: &str = "QH65B2";
+const XCODE_VERSION: &str = "16.4 (16F6)";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PlatformType {
@@ -185,6 +187,11 @@ pub enum XcodeError {
         user_string: Option<String>,
         result_string: Option<String>,
     },
+    #[error("Failed to perform the demanded action: {} ({status})", errors.first().map(|error| error.detail.as_str()).unwrap_or("(null)"))]
+    DeveloperAPI {
+        status: reqwest::StatusCode,
+        errors: Vec<v1::APIError>,
+    },
 
     #[error("Failed to perform the demanded action: {0}")]
     Network(#[from] reqwest::Error),
@@ -266,7 +273,7 @@ impl<'a, 'b> XcodeSession<'a, 'b> {
 
         let response = self
             .app_request_builder(Method::POST, url.as_str())?
-            .header("X-Xcode-Version", "16.4 (16F6)")
+            .header("X-Xcode-Version", XCODE_VERSION)
             .query(&[("clientId", CLIENT_ID)])
             .body(plist_to_body(base_request.into()))
             .send()

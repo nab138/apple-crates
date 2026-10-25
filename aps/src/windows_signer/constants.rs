@@ -1,5 +1,5 @@
 // Shared activation identities from APSDaemon_main.dll, iCloud 15.10.39.0 x64.
-// See ../../docs/windows-signing.md for provenance and decoding details.
+// See the README for their provenance.
 // Only p and q are needed; rsa reconstructs the remaining CRT components.
 
 pub(super) struct SigningIdentity {

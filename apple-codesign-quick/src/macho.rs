@@ -1,36 +1,25 @@
 use crate::error::{CodeSignError, Result};
+use crate::file_bytes::read_file_bytes;
 use crate::signature::{
-    CmsSigner, CodeDirectoryParams, ExecutableSegment, SuperblobSizePlan, der_entitlements_blob,
-    empty_requirements_blob, encode_embedded_signature, entitlement_exec_flags, entitlements_blob,
-    entitlements_xml, planned_superblob_len_from_parts,
+    CSMAGIC_EMBEDDED_ENTITLEMENTS, CSSLOT_ENTITLEMENTS, CmsSigner, CodeDirectoryParams,
+    ExecutableSegment, SignatureBlobs, encode_embedded_signature, entitlement_exec_flags,
+    parse_superblob,
 };
-use byteorder::{BigEndian, ByteOrder, LittleEndian};
+use byteorder::{BigEndian, ByteOrder};
 use plist::Dictionary;
 use rayon::prelude::*;
+use std::borrow::Cow;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use thin::{MachOHeader, ThinMachO};
 
-const MH_MAGIC: u32 = 0xfeed_face;
-const MH_MAGIC_64: u32 = 0xfeed_facf;
-const MH_EXECUTE: u32 = 0x2;
-
-const FAT_MAGIC: u32 = 0xcafe_babe;
-const FAT_MAGIC_64: u32 = 0xcafe_babf;
-
-const LC_SEGMENT: u32 = 0x1;
-const LC_SEGMENT_64: u32 = 0x19;
-const LC_CODE_SIGNATURE: u32 = 0x1d;
-
-const LINKEDIT_DATA_COMMAND_SIZE: usize = 16;
-const FAT_HEADER_SIZE: usize = 8;
-const FAT_ARCH_SIZE: usize = 20;
-const PAGE_SIZE: usize = 16 * 1024;
-const CODE_SIGNATURE_ALIGNMENT: usize = 16;
-const SECTION_TYPE: u32 = 0xff;
-const S_ZEROFILL: u32 = 0x1;
-const S_THREAD_LOCAL_ZEROFILL: u32 = 0x11;
+mod fat;
+mod thin;
 
 pub const DEFAULT_CMS_BLOB_RESERVATION: usize = 16 * 1024;
+
+// Our CMS blob keeps its size between attempts, but a custom CmsSigner may not.
+const MAX_SIGNING_ATTEMPTS: usize = 8;
 
 #[derive(Clone)]
 pub struct MachOSigningConfig<'a> {
@@ -50,7 +39,7 @@ impl<'a> MachOSigningConfig<'a> {
         entitlements: &'a Dictionary,
         cms_signer: Option<&'a dyn CmsSigner>,
     ) -> Self {
-        Self {
+        MachOSigningConfig {
             identifier,
             team_id,
             entitlements,
@@ -63,135 +52,134 @@ impl<'a> MachOSigningConfig<'a> {
 }
 
 pub fn sign_macho_file(path: &Path, config: &MachOSigningConfig<'_>) -> Result<()> {
-    let original = fs::read(path).map_err(|source| CodeSignError::io(path, source))?;
-    let signed = sign_macho_owned(path, original, config)?;
-    fs::write(path, signed).map_err(|source| CodeSignError::io(path, source))?;
-    Ok(())
+    // The file stays mapped only until it's signed in memory, it can't be while we rewrite it.
+    let signed = {
+        let data = read_file_bytes(path)?;
+        sign_macho(path, Cow::Borrowed(data.as_slice()), config)?
+    };
+    fs::write(path, signed).map_err(CodeSignError::io(path))
 }
 
+/// Sign a Mach-O in memory; `path` only names it in errors.
 pub fn sign_macho_data(
     path: &Path,
     data: &[u8],
     config: &MachOSigningConfig<'_>,
 ) -> Result<Vec<u8>> {
-    if let Some(fat_arches) = parse_fat_arches(path, data)? {
-        sign_fat_macho(path, data, fat_arches, config)
-    } else {
-        Ok(sign_thin_macho(path, data.to_vec(), config)?.data)
-    }
+    sign_macho(path, Cow::Borrowed(data), config)
 }
 
-fn sign_macho_owned(
-    path: &Path,
-    data: Vec<u8>,
-    config: &MachOSigningConfig<'_>,
-) -> Result<Vec<u8>> {
-    if let Some(fat_arches) = parse_fat_arches(path, &data)? {
-        sign_fat_macho(path, &data, fat_arches, config)
-    } else {
-        Ok(sign_thin_macho(path, data, config)?.data)
-    }
+/// Read the XML entitlements of a Mach-O's code signature: its arm64 slice's, else the first ones found.
+pub fn read_macho_entitlements(path: &Path) -> Result<Option<Dictionary>> {
+    let data = read_file_bytes(path)?;
+    parse_macho_entitlements(path, data.as_slice())
 }
 
-// copies
-fn sign_fat_macho(
-    path: &Path,
-    data: &[u8],
-    fat_arches: Vec<FatArch>,
-    config: &MachOSigningConfig<'_>,
-) -> Result<Vec<u8>> {
-    let signed_arches = fat_arches
-        .par_iter()
-        .map(|arch| {
-            let bytes = data[arch.offset..arch.offset + arch.size].to_vec();
-            let signed = sign_thin_macho(path, bytes, config)?;
-            Ok(SignedArch {
-                cputype: signed.cputype,
-                cpusubtype: signed.cpusubtype,
-                align: arch.align,
-                data: signed.data,
-            })
-        })
-        .collect::<Result<Vec<_>>>()?;
-
-    rebuild_fat(path, &signed_arches)
-}
-
-fn sign_thin_macho(
-    path: &Path,
-    data: Vec<u8>,
-    config: &MachOSigningConfig<'_>,
-) -> Result<SignedThin> {
-    let mut macho = ThinMachO::parse(path, data)?;
-
-    let requirements = empty_requirements_blob();
-    let entitlements_xml = entitlements_xml(config.entitlements)?;
-    let entitlements = entitlements_blob(&entitlements_xml);
-    let der_entitlements = if macho.is_executable() {
-        Some(der_entitlements_blob(config.entitlements)?)
-    } else {
-        None
+/// Like `read_macho_entitlements`, for a Mach-O in memory; `path` only names it in errors.
+pub fn parse_macho_entitlements(path: &Path, data: &[u8]) -> Result<Option<Dictionary>> {
+    let slices = match fat::parse_fat_arches(path, data)? {
+        Some(mut arches) => {
+            // iOS runs the arm64 slice, so its entitlements are the ones that matter.
+            arches.sort_by_key(|arch| !arch.is_arm64());
+            arches.iter().map(|arch| &data[arch.range()]).collect()
+        }
+        None => vec![data],
     };
 
+    slices
+        .into_iter()
+        .map(|slice| parse_thin_entitlements(path, slice))
+        .find_map(Result::transpose)
+        .transpose()
+}
+
+fn parse_thin_entitlements(path: &Path, data: &[u8]) -> Result<Option<Dictionary>> {
+    let malformed = || CodeSignError::macho(path, "the code signature is malformed");
+    let blobs = MachOHeader::parse(path, data)?
+        .code_signature(path, data)?
+        .map(|superblob| parse_superblob(superblob).ok_or_else(malformed))
+        .transpose()?;
+
+    blobs
+        .into_iter()
+        .flatten()
+        .find(|(slot, _)| *slot == CSSLOT_ENTITLEMENTS)
+        .map(|(_, blob)| match blob.split_at_checked(8) {
+            Some((header, xml)) if BigEndian::read_u32(header) == CSMAGIC_EMBEDDED_ENTITLEMENTS => {
+                Ok(plist::from_bytes(xml)?)
+            }
+            _ => Err(malformed()),
+        })
+        .transpose()
+}
+
+fn sign_macho(
+    path: &Path,
+    data: Cow<'_, [u8]>,
+    config: &MachOSigningConfig<'_>,
+) -> Result<Vec<u8>> {
+    match fat::parse_fat_arches(path, &data)? {
+        Some(arches) => {
+            let slices: Result<Vec<_>> = arches
+                .par_iter()
+                .map(|arch| sign_thin(path, data[arch.range()].to_vec(), config))
+                .collect();
+            fat::build_fat(path, &arches, &slices?)
+        }
+        None => sign_thin(path, data.into_owned(), config),
+    }
+}
+
+fn sign_thin(path: &Path, data: Vec<u8>, config: &MachOSigningConfig<'_>) -> Result<Vec<u8>> {
+    let mut macho = ThinMachO::parse(path, data)?;
+    let is_executable = macho.header.is_executable();
+    let blobs = SignatureBlobs::new(config.entitlements, is_executable)?;
+    let (text_offset, text_size) = macho.header.text_segment;
+    let executable_segment = ExecutableSegment {
+        base: text_offset,
+        limit: text_size,
+        flags: entitlement_exec_flags(config.entitlements, is_executable),
+    };
+
+    // The reservation is decided before signing, since the signature's size is part of the signed header.
     let mut cms_blob_reservation = config.cms_blob_reservation;
+    for _ in 0..MAX_SIGNING_ATTEMPTS {
+        let superblob_len = blobs.superblob_len(
+            config.identifier,
+            config.team_id,
+            macho.code_signature_offset()?,
+            config.cms_signer.map(|_| cms_blob_reservation),
+        );
+        let code_limit = macho.reserve_code_signature(superblob_len)?;
 
-    for _ in 0..8 {
-        let code_limit = macho.code_signature_offset().unwrap_or(macho.data.len());
-        let planned_len = planned_superblob_len_from_parts(SuperblobSizePlan {
-            identifier: config.identifier,
-            team_id: config.team_id,
-            code_limit,
-            is_executable: macho.is_executable(),
-            requirements_blob_len: requirements.len(),
-            entitlements_blob_len: entitlements.len(),
-            der_entitlements_blob_len: der_entitlements.as_ref().map(Vec::len),
-            has_cms_signature: config.cms_signer.is_some(),
-            cms_blob_reservation,
-        });
-
-        macho.reserve_code_signature(planned_len)?;
-
-        let code_limit = macho
-            .code_signature_offset()
-            .ok_or_else(|| CodeSignError::macho(path, "missing LC_CODE_SIGNATURE after reserve"))?;
-        let exec_flags = entitlement_exec_flags(config.entitlements, macho.is_executable());
         let params = CodeDirectoryParams {
             identifier: config.identifier,
             team_id: config.team_id,
             macho_data: &macho.data,
             code_limit,
-            executable_segment: ExecutableSegment {
-                base: macho.exec_segment.base,
-                limit: macho.exec_segment.limit,
-                flags: exec_flags,
-            },
-            is_executable: macho.is_executable(),
-            requirements_blob: &requirements,
-            entitlements_blob: &entitlements,
-            der_entitlements_blob: der_entitlements.as_deref(),
+            executable_segment,
+            is_executable,
+            requirements_blob: &blobs.requirements,
+            entitlements_blob: &blobs.entitlements,
+            der_entitlements_blob: blobs.der_entitlements.as_deref(),
             info_plist: config.info_plist,
             code_resources: config.code_resources,
         };
-
         match encode_embedded_signature(&params, config.cms_signer, cms_blob_reservation) {
             Ok(signature) => {
                 macho.write_code_signature(&signature)?;
-                return Ok(SignedThin {
-                    cputype: macho.cputype,
-                    cpusubtype: macho.cpusubtype,
-                    data: macho.data,
-                });
+                return Ok(macho.data);
             }
             Err(CodeSignError::SignatureTooLarge { actual, .. }) => {
                 cms_blob_reservation = next_reservation(cms_blob_reservation, actual);
             }
-            Err(err) => return Err(err),
+            Err(error) => return Err(error),
         }
     }
 
     Err(CodeSignError::macho(
         path,
-        "CMS signature did not fit after repeated reservation growth",
+        "the CMS signature did not fit after repeated reservation growth",
     ))
 }
 
@@ -200,683 +188,12 @@ fn next_reservation(current: usize, actual: usize) -> usize {
     align_to(doubled.max(actual), 4096)
 }
 
-#[derive(Debug)]
-struct ThinMachO {
-    path: PathBuf,
-    data: Vec<u8>,
-    cputype: i32,
-    cpusubtype: i32,
-    filetype: u32,
-    ncmds: u32,
-    sizeofcmds: u32,
-    header_size: usize,
-    code_signature_command_offset: Option<usize>,
-    linkedit_command_offset: Option<usize>,
-    header_pad_limit: usize,
-    exec_segment: SegmentBounds,
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-struct SegmentBounds {
-    base: u64,
-    limit: u64,
-}
-
-impl ThinMachO {
-    fn parse(path: &Path, data: Vec<u8>) -> Result<Self> {
-        ensure_len(path, &data, 28, "Mach-O header")?;
-
-        let magic = LittleEndian::read_u32(&data[0..4]);
-        let is_64 = match magic {
-            MH_MAGIC => false,
-            MH_MAGIC_64 => true,
-            _ => {
-                return Err(CodeSignError::macho(
-                    path,
-                    format!("unsupported Mach-O magic 0x{magic:08x}"),
-                ));
-            }
-        };
-
-        let header_size = if is_64 { 32 } else { 28 };
-        ensure_len(path, &data, header_size, "Mach-O header")?;
-
-        let cputype = LittleEndian::read_i32(&data[4..8]);
-        let cpusubtype = LittleEndian::read_i32(&data[8..12]);
-        let filetype = LittleEndian::read_u32(&data[12..16]);
-        let ncmds = LittleEndian::read_u32(&data[16..20]);
-        let sizeofcmds = LittleEndian::read_u32(&data[20..24]);
-        let commands_end = checked_add(path, header_size, sizeofcmds as usize, "load commands")?;
-        ensure_len(path, &data, commands_end, "load commands")?;
-
-        let mut offset = header_size;
-        let mut code_signature_command_offset = None;
-        let mut linkedit_command_offset = None;
-        let mut first_section_offset = None;
-        let mut exec_segment = SegmentBounds::default();
-
-        for _ in 0..ncmds {
-            ensure_len(path, &data, offset + 8, "load command")?;
-            let cmd = LittleEndian::read_u32(&data[offset..offset + 4]);
-            let cmdsize = LittleEndian::read_u32(&data[offset + 4..offset + 8]) as usize;
-            if cmdsize < 8 {
-                return Err(CodeSignError::macho(
-                    path,
-                    "load command is smaller than 8 bytes",
-                ));
-            }
-            let command_end = checked_add(path, offset, cmdsize, "load command")?;
-            if command_end > commands_end {
-                return Err(CodeSignError::macho(
-                    path,
-                    "load command extends beyond sizeofcmds",
-                ));
-            }
-
-            match cmd {
-                LC_SEGMENT => {
-                    parse_segment_32(
-                        path,
-                        &data,
-                        offset,
-                        cmdsize,
-                        &mut linkedit_command_offset,
-                        &mut exec_segment,
-                        &mut first_section_offset,
-                    )?;
-                }
-                LC_SEGMENT_64 => {
-                    parse_segment_64(
-                        path,
-                        &data,
-                        offset,
-                        cmdsize,
-                        &mut linkedit_command_offset,
-                        &mut exec_segment,
-                        &mut first_section_offset,
-                    )?;
-                }
-                LC_CODE_SIGNATURE => {
-                    if cmdsize < LINKEDIT_DATA_COMMAND_SIZE {
-                        return Err(CodeSignError::macho(path, "LC_CODE_SIGNATURE is too small"));
-                    }
-                    code_signature_command_offset = Some(offset);
-                }
-                _ => {}
-            }
-
-            offset = command_end;
-        }
-
-        let header_pad_limit = first_section_offset
-            .filter(|offset| *offset > commands_end)
-            .unwrap_or(data.len())
-            .min(data.len());
-
-        Ok(Self {
-            path: path.to_path_buf(),
-            data,
-            cputype,
-            cpusubtype,
-            filetype,
-            ncmds,
-            sizeofcmds,
-            header_size,
-            code_signature_command_offset,
-            linkedit_command_offset,
-            header_pad_limit,
-            exec_segment,
-        })
-    }
-
-    fn is_executable(&self) -> bool {
-        self.filetype == MH_EXECUTE
-    }
-
-    fn code_signature_offset(&self) -> Option<usize> {
-        self.code_signature_command_offset
-            .map(|offset| LittleEndian::read_u32(&self.data[offset + 8..offset + 12]) as usize)
-    }
-
-    fn reserve_code_signature(&mut self, signature_len: usize) -> Result<()> {
-        if self.code_signature_command_offset.is_none() {
-            self.install_code_signature_command(signature_len)?;
-        }
-
-        let command_offset = self
-            .code_signature_command_offset
-            .ok_or_else(|| CodeSignError::macho(&self.path, "missing LC_CODE_SIGNATURE"))?;
-        let dataoff =
-            LittleEndian::read_u32(&self.data[command_offset + 8..command_offset + 12]) as usize;
-        let datasize =
-            LittleEndian::read_u32(&self.data[command_offset + 12..command_offset + 16]) as usize;
-
-        if datasize == 0 {
-            return self.allocate_code_signature(command_offset, signature_len);
-        }
-
-        if signature_len <= datasize {
-            self.zero_signature_region(dataoff, datasize)?;
-            return Ok(());
-        }
-
-        let old_end = checked_add(&self.path, dataoff, datasize, "code signature")?;
-        if old_end < self.data.len() {
-            return Err(CodeSignError::macho(
-                &self.path,
-                "cannot grow a code signature that is not at the end of the Mach-O slice",
-            ));
-        }
-
-        let linkedit_offset = self.linkedit_command_offset.ok_or_else(|| {
-            CodeSignError::macho(&self.path, "missing __LINKEDIT segment for code signature")
-        })?;
-
-        let extra_file_size = signature_len - datasize;
-        self.grow_linkedit_segment(linkedit_offset, extra_file_size)?;
-
-        self.data.truncate(dataoff);
-        self.data.resize(dataoff + signature_len, 0);
-        LittleEndian::write_u32(
-            &mut self.data[command_offset + 8..command_offset + 12],
-            dataoff.try_into().map_err(|_| {
-                CodeSignError::macho(&self.path, "code signature offset exceeds u32")
-            })?,
-        );
-        LittleEndian::write_u32(
-            &mut self.data[command_offset + 12..command_offset + 16],
-            signature_len
-                .try_into()
-                .map_err(|_| CodeSignError::macho(&self.path, "code signature size exceeds u32"))?,
-        );
-
-        Ok(())
-    }
-
-    fn install_code_signature_command(&mut self, signature_len: usize) -> Result<()> {
-        let command_offset = self.header_size + self.sizeofcmds as usize;
-        let command_end = command_offset + LINKEDIT_DATA_COMMAND_SIZE;
-
-        if command_end > self.header_pad_limit {
-            return Err(CodeSignError::NeedsCodeSignatureAllocation {
-                path: self.path.clone(),
-                signature_len,
-            });
-        }
-
-        if command_end > self.data.len() {
-            return Err(CodeSignError::macho(
-                &self.path,
-                "Mach-O ended before available load command padding",
-            ));
-        }
-
-        if self.data[command_offset..command_end]
-            .iter()
-            .any(|byte| *byte != 0)
-        {
-            return Err(CodeSignError::NeedsCodeSignatureAllocation {
-                path: self.path.clone(),
-                signature_len,
-            });
-        }
-
-        LittleEndian::write_u32(
-            &mut self.data[command_offset..command_offset + 4],
-            LC_CODE_SIGNATURE,
-        );
-        LittleEndian::write_u32(
-            &mut self.data[command_offset + 4..command_offset + 8],
-            LINKEDIT_DATA_COMMAND_SIZE as u32,
-        );
-        LittleEndian::write_u32(&mut self.data[command_offset + 8..command_offset + 12], 0);
-        LittleEndian::write_u32(&mut self.data[command_offset + 12..command_offset + 16], 0);
-
-        self.ncmds += 1;
-        self.sizeofcmds += LINKEDIT_DATA_COMMAND_SIZE as u32;
-        LittleEndian::write_u32(&mut self.data[16..20], self.ncmds);
-        LittleEndian::write_u32(&mut self.data[20..24], self.sizeofcmds);
-        self.code_signature_command_offset = Some(command_offset);
-
-        Ok(())
-    }
-
-    fn allocate_code_signature(
-        &mut self,
-        command_offset: usize,
-        signature_len: usize,
-    ) -> Result<()> {
-        let linkedit_offset = self.linkedit_command_offset.ok_or_else(|| {
-            CodeSignError::macho(&self.path, "missing __LINKEDIT segment for code signature")
-        })?;
-        let linkedit_end = self.linkedit_file_end(linkedit_offset)?;
-        if linkedit_end > self.data.len() {
-            return Err(CodeSignError::macho(
-                &self.path,
-                "__LINKEDIT extends beyond the Mach-O slice",
-            ));
-        }
-
-        let dataoff = align_to(linkedit_end, CODE_SIGNATURE_ALIGNMENT);
-        let padding = dataoff - linkedit_end;
-        self.resize_linkedit_for_new_signature(linkedit_offset, padding, signature_len)?;
-
-        self.data.truncate(linkedit_end);
-        self.data.resize(dataoff + signature_len, 0);
-
-        LittleEndian::write_u32(
-            &mut self.data[command_offset + 8..command_offset + 12],
-            dataoff.try_into().map_err(|_| {
-                CodeSignError::macho(&self.path, "code signature offset exceeds u32")
-            })?,
-        );
-        LittleEndian::write_u32(
-            &mut self.data[command_offset + 12..command_offset + 16],
-            signature_len
-                .try_into()
-                .map_err(|_| CodeSignError::macho(&self.path, "code signature size exceeds u32"))?,
-        );
-
-        Ok(())
-    }
-
-    fn write_code_signature(&mut self, signature: &[u8]) -> Result<()> {
-        let command_offset = self
-            .code_signature_command_offset
-            .ok_or_else(|| CodeSignError::macho(&self.path, "missing LC_CODE_SIGNATURE"))?;
-        let dataoff =
-            LittleEndian::read_u32(&self.data[command_offset + 8..command_offset + 12]) as usize;
-        let datasize =
-            LittleEndian::read_u32(&self.data[command_offset + 12..command_offset + 16]) as usize;
-
-        if signature.len() > datasize {
-            return Err(CodeSignError::macho(
-                &self.path,
-                "encoded signature exceeded reserved LC_CODE_SIGNATURE size",
-            ));
-        }
-
-        let end = checked_add(&self.path, dataoff, datasize, "code signature")?;
-        ensure_len(&self.path, &self.data, end, "code signature")?;
-        self.data[dataoff..dataoff + signature.len()].copy_from_slice(signature);
-        self.data[dataoff + signature.len()..end].fill(0);
-        Ok(())
-    }
-
-    fn zero_signature_region(&mut self, dataoff: usize, datasize: usize) -> Result<()> {
-        let end = checked_add(&self.path, dataoff, datasize, "code signature")?;
-        ensure_len(&self.path, &self.data, end, "code signature")?;
-        self.data[dataoff..end].fill(0);
-        Ok(())
-    }
-
-    fn grow_linkedit_segment(
-        &mut self,
-        command_offset: usize,
-        extra_file_size: usize,
-    ) -> Result<()> {
-        let cmd = LittleEndian::read_u32(&self.data[command_offset..command_offset + 4]);
-        match cmd {
-            LC_SEGMENT => {
-                let filesize_offset = command_offset + 36;
-                let vmsize_offset = command_offset + 28;
-                let filesize =
-                    LittleEndian::read_u32(&self.data[filesize_offset..filesize_offset + 4])
-                        as usize;
-                let vmsize =
-                    LittleEndian::read_u32(&self.data[vmsize_offset..vmsize_offset + 4]) as usize;
-                let new_filesize =
-                    checked_add(&self.path, filesize, extra_file_size, "__LINKEDIT filesize")?;
-                let new_vmsize = vmsize.max(page_ceil(new_filesize));
-
-                LittleEndian::write_u32(
-                    &mut self.data[filesize_offset..filesize_offset + 4],
-                    new_filesize.try_into().map_err(|_| {
-                        CodeSignError::macho(&self.path, "__LINKEDIT filesize exceeds u32")
-                    })?,
-                );
-                LittleEndian::write_u32(
-                    &mut self.data[vmsize_offset..vmsize_offset + 4],
-                    new_vmsize.try_into().map_err(|_| {
-                        CodeSignError::macho(&self.path, "__LINKEDIT vmsize exceeds u32")
-                    })?,
-                );
-            }
-            LC_SEGMENT_64 => {
-                let filesize_offset = command_offset + 48;
-                let vmsize_offset = command_offset + 32;
-                let filesize =
-                    LittleEndian::read_u64(&self.data[filesize_offset..filesize_offset + 8]);
-                let vmsize = LittleEndian::read_u64(&self.data[vmsize_offset..vmsize_offset + 8]);
-                let extra_file_size = u64::try_from(extra_file_size).map_err(|_| {
-                    CodeSignError::macho(&self.path, "__LINKEDIT growth exceeds u64")
-                })?;
-                let new_filesize = filesize.checked_add(extra_file_size).ok_or_else(|| {
-                    CodeSignError::macho(&self.path, "__LINKEDIT filesize overflow")
-                })?;
-                let new_vmsize = vmsize.max(page_ceil_u64(new_filesize));
-
-                LittleEndian::write_u64(
-                    &mut self.data[filesize_offset..filesize_offset + 8],
-                    new_filesize,
-                );
-                LittleEndian::write_u64(
-                    &mut self.data[vmsize_offset..vmsize_offset + 8],
-                    new_vmsize,
-                );
-            }
-            _ => {
-                return Err(CodeSignError::macho(
-                    &self.path,
-                    "__LINKEDIT command was not a segment command",
-                ));
-            }
-        }
-
-        Ok(())
-    }
-
-    fn linkedit_file_end(&self, command_offset: usize) -> Result<usize> {
-        let cmd = LittleEndian::read_u32(&self.data[command_offset..command_offset + 4]);
-        match cmd {
-            LC_SEGMENT => {
-                let fileoff =
-                    LittleEndian::read_u32(&self.data[command_offset + 32..command_offset + 36])
-                        as usize;
-                let filesize =
-                    LittleEndian::read_u32(&self.data[command_offset + 36..command_offset + 40])
-                        as usize;
-                checked_add(&self.path, fileoff, filesize, "__LINKEDIT end")
-            }
-            LC_SEGMENT_64 => {
-                let fileoff =
-                    LittleEndian::read_u64(&self.data[command_offset + 40..command_offset + 48]);
-                let filesize =
-                    LittleEndian::read_u64(&self.data[command_offset + 48..command_offset + 56]);
-                let end = fileoff
-                    .checked_add(filesize)
-                    .ok_or_else(|| CodeSignError::macho(&self.path, "__LINKEDIT end overflow"))?;
-                usize::try_from(end)
-                    .map_err(|_| CodeSignError::macho(&self.path, "__LINKEDIT end exceeds usize"))
-            }
-            _ => Err(CodeSignError::macho(
-                &self.path,
-                "__LINKEDIT command was not a segment command",
-            )),
-        }
-    }
-
-    fn resize_linkedit_for_new_signature(
-        &mut self,
-        command_offset: usize,
-        padding: usize,
-        signature_len: usize,
-    ) -> Result<()> {
-        let extra_file_size = checked_add(
-            &self.path,
-            padding,
-            signature_len,
-            "__LINKEDIT code signature growth",
-        )?;
-        self.grow_linkedit_segment(command_offset, extra_file_size)
-    }
-}
-
-#[derive(Debug)]
-struct SignedThin {
-    cputype: i32,
-    cpusubtype: i32,
-    data: Vec<u8>,
-}
-
-#[derive(Clone, Debug)]
-struct FatArch {
-    offset: usize,
-    size: usize,
-    align: u32,
-}
-
-#[derive(Debug)]
-struct SignedArch {
-    cputype: i32,
-    cpusubtype: i32,
-    align: u32,
-    data: Vec<u8>,
-}
-
-fn parse_fat_arches(path: &Path, data: &[u8]) -> Result<Option<Vec<FatArch>>> {
-    if data.len() < 4 {
-        return Err(CodeSignError::macho(path, "file is too small"));
-    }
-
-    let magic = BigEndian::read_u32(&data[0..4]);
-    if magic == FAT_MAGIC_64 {
-        return Err(CodeSignError::macho(
-            path,
-            "64-bit fat Mach-O headers are not supported yet",
-        ));
-    }
-    if magic != FAT_MAGIC {
-        return Ok(None);
-    }
-
-    ensure_len(path, data, FAT_HEADER_SIZE, "fat header")?;
-    let nfat_arch = BigEndian::read_u32(&data[4..8]) as usize;
-    let table_len = checked_mul(path, nfat_arch, FAT_ARCH_SIZE, "fat architecture table")?;
-    ensure_len(
-        path,
-        data,
-        FAT_HEADER_SIZE + table_len,
-        "fat architecture table",
-    )?;
-
-    let mut arches = Vec::with_capacity(nfat_arch);
-    for index in 0..nfat_arch {
-        let offset = FAT_HEADER_SIZE + index * FAT_ARCH_SIZE;
-        let arch_offset = BigEndian::read_u32(&data[offset + 8..offset + 12]) as usize;
-        let size = BigEndian::read_u32(&data[offset + 12..offset + 16]) as usize;
-        let align = BigEndian::read_u32(&data[offset + 16..offset + 20]);
-        ensure_len(path, data, arch_offset + size, "fat architecture slice")?;
-        arches.push(FatArch {
-            offset: arch_offset,
-            size,
-            align,
-        });
-    }
-
-    Ok(Some(arches))
-}
-
-fn rebuild_fat(path: &Path, arches: &[SignedArch]) -> Result<Vec<u8>> {
-    let table_len = checked_mul(path, arches.len(), FAT_ARCH_SIZE, "fat architecture table")?;
-    let mut records = Vec::with_capacity(arches.len());
-    let mut cursor = FAT_HEADER_SIZE + table_len;
-
-    for arch in arches {
-        let alignment = arch_alignment(path, arch.align)?;
-        cursor = align_to(cursor, alignment);
-        records.push((cursor, arch));
-        cursor = checked_add(path, cursor, arch.data.len(), "fat Mach-O data")?;
-    }
-
-    if cursor > u32::MAX as usize {
-        return Err(CodeSignError::macho(
-            path,
-            "fat Mach-O exceeds 32-bit offsets",
-        ));
-    }
-
-    let mut out = vec![0; FAT_HEADER_SIZE + table_len];
-    BigEndian::write_u32(&mut out[0..4], FAT_MAGIC);
-    BigEndian::write_u32(&mut out[4..8], arches.len() as u32);
-
-    for (index, (offset, arch)) in records.iter().enumerate() {
-        let record_offset = FAT_HEADER_SIZE + index * FAT_ARCH_SIZE;
-        BigEndian::write_i32(&mut out[record_offset..record_offset + 4], arch.cputype);
-        BigEndian::write_i32(
-            &mut out[record_offset + 4..record_offset + 8],
-            arch.cpusubtype,
-        );
-        BigEndian::write_u32(
-            &mut out[record_offset + 8..record_offset + 12],
-            *offset as u32,
-        );
-        BigEndian::write_u32(
-            &mut out[record_offset + 12..record_offset + 16],
-            arch.data.len() as u32,
-        );
-        BigEndian::write_u32(&mut out[record_offset + 16..record_offset + 20], arch.align);
-    }
-
-    for (offset, arch) in records {
-        out.resize(offset, 0);
-        out.extend_from_slice(&arch.data);
-    }
-
-    Ok(out)
-}
-
-fn parse_segment_32(
-    path: &Path,
-    data: &[u8],
-    offset: usize,
-    cmdsize: usize,
-    linkedit_command_offset: &mut Option<usize>,
-    exec_segment: &mut SegmentBounds,
-    first_section_offset: &mut Option<usize>,
-) -> Result<()> {
-    if cmdsize < 56 {
-        return Err(CodeSignError::macho(path, "LC_SEGMENT is too small"));
-    }
-
-    let name = segment_name(&data[offset + 8..offset + 24]);
-    let fileoff = LittleEndian::read_u32(&data[offset + 32..offset + 36]) as u64;
-    let filesize = LittleEndian::read_u32(&data[offset + 36..offset + 40]) as u64;
-    let nsects = LittleEndian::read_u32(&data[offset + 48..offset + 52]) as usize;
-    if name == "__TEXT" {
-        exec_segment.base = fileoff;
-        exec_segment.limit = fileoff + filesize;
-    } else if name == "__LINKEDIT" {
-        *linkedit_command_offset = Some(offset);
-    }
-
-    let sections_offset = offset + 56;
-    let sections_size = checked_mul(path, nsects, 68, "LC_SEGMENT sections")?;
-    if sections_offset + sections_size > offset + cmdsize {
-        return Err(CodeSignError::macho(
-            path,
-            "LC_SEGMENT sections exceed cmdsize",
-        ));
-    }
-
-    if nsects == 0 {
-        if fileoff != 0 && filesize != 0 {
-            record_first_section_offset(first_section_offset, fileoff as usize);
-        }
-    } else {
-        for index in 0..nsects {
-            let section_offset = sections_offset + index * 68;
-            let size = LittleEndian::read_u32(&data[section_offset + 36..section_offset + 40]);
-            let file_offset =
-                LittleEndian::read_u32(&data[section_offset + 40..section_offset + 44]) as usize;
-            let flags = LittleEndian::read_u32(&data[section_offset + 56..section_offset + 60]);
-            if section_has_file_contents(size as u64, flags) {
-                record_first_section_offset(first_section_offset, file_offset);
-            }
-        }
-    }
-
-    Ok(())
-}
-
-fn parse_segment_64(
-    path: &Path,
-    data: &[u8],
-    offset: usize,
-    cmdsize: usize,
-    linkedit_command_offset: &mut Option<usize>,
-    exec_segment: &mut SegmentBounds,
-    first_section_offset: &mut Option<usize>,
-) -> Result<()> {
-    if cmdsize < 72 {
-        return Err(CodeSignError::macho(path, "LC_SEGMENT_64 is too small"));
-    }
-
-    let name = segment_name(&data[offset + 8..offset + 24]);
-    let fileoff = LittleEndian::read_u64(&data[offset + 40..offset + 48]);
-    let filesize = LittleEndian::read_u64(&data[offset + 48..offset + 56]);
-    let nsects = LittleEndian::read_u32(&data[offset + 64..offset + 68]) as usize;
-
-    if name == "__TEXT" {
-        exec_segment.base = fileoff;
-        exec_segment.limit = fileoff + filesize;
-    } else if name == "__LINKEDIT" {
-        *linkedit_command_offset = Some(offset);
-    }
-
-    let sections_offset = offset + 72;
-    let sections_size = checked_mul(path, nsects, 80, "LC_SEGMENT_64 sections")?;
-    if sections_offset + sections_size > offset + cmdsize {
-        return Err(CodeSignError::macho(
-            path,
-            "LC_SEGMENT_64 sections exceed cmdsize",
-        ));
-    }
-
-    if nsects == 0 {
-        if fileoff != 0 && filesize != 0 {
-            record_first_section_offset(
-                first_section_offset,
-                usize::try_from(fileoff)
-                    .map_err(|_| CodeSignError::macho(path, "segment file offset exceeds usize"))?,
-            );
-        }
-    } else {
-        for index in 0..nsects {
-            let section_offset = sections_offset + index * 80;
-            let size = LittleEndian::read_u64(&data[section_offset + 40..section_offset + 48]);
-            let file_offset =
-                LittleEndian::read_u32(&data[section_offset + 48..section_offset + 52]) as usize;
-            let flags = LittleEndian::read_u32(&data[section_offset + 68..section_offset + 72]);
-            if section_has_file_contents(size, flags) {
-                record_first_section_offset(first_section_offset, file_offset);
-            }
-        }
-    }
-
-    Ok(())
-}
-
-fn section_has_file_contents(size: u64, flags: u32) -> bool {
-    let section_type = flags & SECTION_TYPE;
-    size != 0 && section_type != S_ZEROFILL && section_type != S_THREAD_LOCAL_ZEROFILL
-}
-
-fn record_first_section_offset(first_section_offset: &mut Option<usize>, file_offset: usize) {
-    if file_offset == 0 {
-        return;
-    }
-
-    match first_section_offset {
-        Some(existing) if *existing <= file_offset => {}
-        _ => *first_section_offset = Some(file_offset),
-    }
-}
-
-fn segment_name(bytes: &[u8]) -> &str {
-    let end = bytes
-        .iter()
-        .position(|byte| *byte == 0)
-        .unwrap_or(bytes.len());
-    std::str::from_utf8(&bytes[..end]).unwrap_or("")
-}
-
 fn ensure_len(path: &Path, data: &[u8], required: usize, what: &str) -> Result<()> {
     if data.len() < required {
         return Err(CodeSignError::macho(
             path,
             format!(
-                "{what} requires {required} bytes, file only has {}",
+                "{what} requires {required} bytes, there are only {}",
                 data.len()
             ),
         ));
@@ -884,23 +201,9 @@ fn ensure_len(path: &Path, data: &[u8], required: usize, what: &str) -> Result<(
     Ok(())
 }
 
-fn checked_add(path: &Path, a: usize, b: usize, what: &str) -> Result<usize> {
-    a.checked_add(b)
+fn checked_add(path: &Path, left: usize, right: usize, what: &str) -> Result<usize> {
+    left.checked_add(right)
         .ok_or_else(|| CodeSignError::macho(path, format!("{what} offset overflow")))
-}
-
-fn checked_mul(path: &Path, a: usize, b: usize, what: &str) -> Result<usize> {
-    a.checked_mul(b)
-        .ok_or_else(|| CodeSignError::macho(path, format!("{what} size overflow")))
-}
-
-fn page_ceil(value: usize) -> usize {
-    align_to(value, PAGE_SIZE)
-}
-
-fn page_ceil_u64(value: u64) -> u64 {
-    let alignment = PAGE_SIZE as u64;
-    value.saturating_add(alignment - 1) & !(alignment - 1)
 }
 
 fn align_to(value: usize, alignment: usize) -> usize {
@@ -908,19 +211,20 @@ fn align_to(value: usize, alignment: usize) -> usize {
     (value + alignment - 1) & !(alignment - 1)
 }
 
-fn arch_alignment(path: &Path, align: u32) -> Result<usize> {
-    1usize
-        .checked_shl(align)
-        .filter(|alignment| *alignment > 0)
-        .ok_or_else(|| CodeSignError::macho(path, format!("invalid fat arch alignment {align}")))
-}
-
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::signature::{CSMAGIC_EMBEDDED_SIGNATURE, CmsSigningRequest};
+    use byteorder::LittleEndian;
+    use plist::Value;
+    use thin::{
+        CODE_SIGNATURE_ALIGNMENT, LC_CODE_SIGNATURE, LC_SEGMENT_64, LINKEDIT_DATA_COMMAND_LEN,
+        MH_EXECUTE, MH_MAGIC_64, SEGMENT_PAGE_SIZE,
+    };
 
-    const CPU_TYPE_ARM64_TEST: i32 = 0x0100_000c;
+    const CPU_TYPE_ARM64: i32 = 0x0100_000c;
+    const CPU_TYPE_ARMV7: i32 = 0xc;
+    const CODE_SIGNATURE_COMMAND: usize = 32 + 72 + 72;
 
     struct TestCmsSigner;
 
@@ -930,80 +234,182 @@ mod tests {
         }
     }
 
+    fn config(entitlements: &Dictionary) -> MachOSigningConfig<'_> {
+        MachOSigningConfig::new("com.example.test", "TEAMID", entitlements, None)
+    }
+
+    fn code_signature_range(macho: &[u8], command: usize) -> (usize, usize) {
+        (
+            LittleEndian::read_u32(&macho[command + 8..]) as usize,
+            LittleEndian::read_u32(&macho[command + 12..]) as usize,
+        )
+    }
+
+    /// An arm64 executable with __TEXT, an empty __LINKEDIT and an empty LC_CODE_SIGNATURE.
+    pub(crate) fn test_macho() -> Vec<u8> {
+        let linkedit_offset = 512;
+        let mut data = vec![0; linkedit_offset];
+        write_header(&mut data, 3, 72 + 72 + 16);
+        write_segment_64(&mut data, 32, "__TEXT", 0, linkedit_offset as u64, 0);
+        write_segment_64(
+            &mut data,
+            32 + 72,
+            "__LINKEDIT",
+            linkedit_offset as u64,
+            0,
+            0,
+        );
+        for (offset, value) in [
+            (0, LC_CODE_SIGNATURE),
+            (4, LINKEDIT_DATA_COMMAND_LEN as u32),
+            (8, linkedit_offset as u32),
+            (12, 0),
+        ] {
+            LittleEndian::write_u32(&mut data[CODE_SIGNATURE_COMMAND + offset..], value);
+        }
+        data
+    }
+
+    /// An arm64 executable without LC_CODE_SIGNATURE, `headerpad` bytes of padding before its first section.
+    fn macho_without_signature(headerpad: usize, section_flags: u32) -> Vec<u8> {
+        let commands_len = 152 + 72;
+        let content_offset = 32 + commands_len + headerpad;
+        let linkedit_offset = 512;
+        let mut data = vec![0; linkedit_offset + 33];
+        write_header(&mut data, 2, commands_len);
+        write_segment_64(&mut data, 32, "__TEXT", 0, linkedit_offset as u64, 1);
+
+        let section = 32 + 72;
+        LittleEndian::write_u64(&mut data[section + 40..], 1);
+        LittleEndian::write_u32(&mut data[section + 48..], content_offset as u32);
+        LittleEndian::write_u32(&mut data[section + 64..], section_flags);
+
+        write_segment_64(
+            &mut data,
+            32 + 152,
+            "__LINKEDIT",
+            linkedit_offset as u64,
+            33,
+            0,
+        );
+        data[content_offset] = 0xaa;
+        data[linkedit_offset] = 0xbb;
+        data
+    }
+
+    fn write_header(data: &mut [u8], command_count: u32, commands_len: usize) {
+        LittleEndian::write_u32(&mut data[0..], MH_MAGIC_64);
+        LittleEndian::write_i32(&mut data[4..], CPU_TYPE_ARM64);
+        LittleEndian::write_u32(&mut data[12..], MH_EXECUTE);
+        LittleEndian::write_u32(&mut data[16..], command_count);
+        LittleEndian::write_u32(&mut data[20..], commands_len as u32);
+    }
+
+    fn write_segment_64(
+        data: &mut [u8],
+        offset: usize,
+        name: &str,
+        fileoff: u64,
+        filesize: u64,
+        section_count: u32,
+    ) {
+        LittleEndian::write_u32(&mut data[offset..], LC_SEGMENT_64);
+        LittleEndian::write_u32(&mut data[offset + 4..], 72 + 80 * section_count);
+        data[offset + 8..offset + 8 + name.len()].copy_from_slice(name.as_bytes());
+        LittleEndian::write_u64(
+            &mut data[offset + 32..],
+            filesize.next_multiple_of(SEGMENT_PAGE_SIZE),
+        );
+        LittleEndian::write_u64(&mut data[offset + 40..], fileoff);
+        LittleEndian::write_u64(&mut data[offset + 48..], filesize);
+        LittleEndian::write_u32(&mut data[offset + 64..], section_count);
+    }
+
+    fn fat(slices: &[(i32, &[u8])]) -> Vec<u8> {
+        let mut data = vec![0; 0x4000];
+        BigEndian::write_u32(&mut data[0..], fat::FAT_MAGIC);
+        BigEndian::write_u32(&mut data[4..], slices.len() as u32);
+        for (index, (cpu_type, slice)) in slices.iter().enumerate() {
+            let record = 8 + index * 20;
+            let offset = data.len().next_multiple_of(0x4000);
+            BigEndian::write_i32(&mut data[record..], *cpu_type);
+            BigEndian::write_u32(&mut data[record + 8..], offset as u32);
+            BigEndian::write_u32(&mut data[record + 12..], slice.len() as u32);
+            BigEndian::write_u32(&mut data[record + 16..], 14);
+            data.resize(offset, 0);
+            data.extend_from_slice(slice);
+        }
+        data
+    }
+
     #[test]
     fn signs_thin_macho_by_growing_existing_code_signature() {
-        let macho = minimal_macho_with_empty_signature();
         let entitlements = Dictionary::new();
-        let config = MachOSigningConfig::new("com.example.test", "TEAMID", &entitlements, None);
+        let signed = sign_macho_data(
+            Path::new("TestBinary"),
+            &test_macho(),
+            &config(&entitlements),
+        )
+        .unwrap();
 
-        let signed = sign_macho_data(Path::new("TestBinary"), &macho, &config).unwrap();
-
-        let code_sig_cmd = 32 + 72 + 72;
-        let dataoff = LittleEndian::read_u32(&signed[code_sig_cmd + 8..code_sig_cmd + 12]) as usize;
-        let datasize =
-            LittleEndian::read_u32(&signed[code_sig_cmd + 12..code_sig_cmd + 16]) as usize;
-
+        let (dataoff, datasize) = code_signature_range(&signed, CODE_SIGNATURE_COMMAND);
         assert!(datasize > 0);
         assert_eq!(signed.len(), dataoff + datasize);
         assert_eq!(
-            BigEndian::read_u32(&signed[dataoff..dataoff + 4]),
+            BigEndian::read_u32(&signed[dataoff..]),
             CSMAGIC_EMBEDDED_SIGNATURE
         );
     }
 
     #[test]
     fn signature_growth_keeps_linkedit_vmsize_large_enough() {
-        let mut macho = minimal_macho_with_empty_signature();
-        let linkedit_cmd = 32 + 72;
-        let code_sig_cmd = linkedit_cmd + 72;
-        let linkedit_fileoff = 512usize;
-        let old_signature_size = 1usize;
-        let dataoff = linkedit_fileoff + PAGE_SIZE - old_signature_size;
+        let mut macho = test_macho();
+        let linkedit_command = 32 + 72;
+        let linkedit_offset = 512;
+        let old_signature_size = 1;
+        let dataoff = linkedit_offset + SEGMENT_PAGE_SIZE as usize - old_signature_size;
 
         macho.resize(dataoff + old_signature_size, 0);
         write_segment_64(
             &mut macho,
-            linkedit_cmd,
+            linkedit_command,
             "__LINKEDIT",
-            linkedit_fileoff as u64,
-            PAGE_SIZE as u64,
+            linkedit_offset as u64,
+            SEGMENT_PAGE_SIZE,
+            0,
         );
+        LittleEndian::write_u32(&mut macho[CODE_SIGNATURE_COMMAND + 8..], dataoff as u32);
         LittleEndian::write_u32(
-            &mut macho[code_sig_cmd + 8..code_sig_cmd + 12],
-            dataoff as u32,
-        );
-        LittleEndian::write_u32(
-            &mut macho[code_sig_cmd + 12..code_sig_cmd + 16],
+            &mut macho[CODE_SIGNATURE_COMMAND + 12..],
             old_signature_size as u32,
         );
 
         let entitlements = Dictionary::new();
-        let config = MachOSigningConfig::new("com.example.test", "TEAMID", &entitlements, None);
-        let signed = sign_macho_data(Path::new("PageBoundaryBinary"), &macho, &config).unwrap();
+        let signed = sign_macho_data(
+            Path::new("PageBoundaryBinary"),
+            &macho,
+            &config(&entitlements),
+        )
+        .unwrap();
 
-        let filesize = LittleEndian::read_u64(&signed[linkedit_cmd + 48..linkedit_cmd + 56]);
-        let vmsize = LittleEndian::read_u64(&signed[linkedit_cmd + 32..linkedit_cmd + 40]);
-
-        assert!(filesize > PAGE_SIZE as u64);
-        assert!(vmsize >= filesize);
-        assert_eq!(vmsize, page_ceil_u64(filesize));
+        let filesize = LittleEndian::read_u64(&signed[linkedit_command + 48..]);
+        let vmsize = LittleEndian::read_u64(&signed[linkedit_command + 32..]);
+        assert!(filesize > SEGMENT_PAGE_SIZE);
+        assert_eq!(vmsize, filesize.next_multiple_of(SEGMENT_PAGE_SIZE));
     }
 
     #[test]
     fn cms_reservation_is_zero_padding_after_superblob() {
-        let macho = minimal_macho_with_empty_signature();
         let entitlements = Dictionary::new();
-        let signer = TestCmsSigner;
-        let mut config =
-            MachOSigningConfig::new("com.example.test", "TEAMID", &entitlements, Some(&signer));
-        config.cms_blob_reservation = 1024;
+        let config = MachOSigningConfig {
+            cms_signer: Some(&TestCmsSigner),
+            cms_blob_reservation: 1024,
+            ..config(&entitlements)
+        };
 
-        let signed = sign_macho_data(Path::new("TestBinary"), &macho, &config).unwrap();
-        let code_sig_cmd = 32 + 72 + 72;
-        let dataoff = LittleEndian::read_u32(&signed[code_sig_cmd + 8..code_sig_cmd + 12]) as usize;
-        let datasize =
-            LittleEndian::read_u32(&signed[code_sig_cmd + 12..code_sig_cmd + 16]) as usize;
-        let superblob_len = BigEndian::read_u32(&signed[dataoff + 4..dataoff + 8]) as usize;
+        let signed = sign_macho_data(Path::new("TestBinary"), &test_macho(), &config).unwrap();
+        let (dataoff, datasize) = code_signature_range(&signed, CODE_SIGNATURE_COMMAND);
+        let superblob_len = BigEndian::read_u32(&signed[dataoff + 4..]) as usize;
 
         assert!(superblob_len < datasize);
         assert!(
@@ -1014,154 +420,163 @@ mod tests {
     }
 
     #[test]
-    fn allocates_code_signature_command_when_headerpad_exists() {
-        let macho = minimal_macho_without_signature(128);
+    fn empty_signature_command_is_planned_from_where_the_signature_lands() {
+        // dataoff is stale: the signature goes after __LINKEDIT, the code limit has to follow.
+        let mut macho = test_macho();
+        macho.resize(4 * 4096, 0x55);
+        write_segment_64(&mut macho, 32, "__TEXT", 0, 4 * 4096, 0);
+        write_segment_64(&mut macho, 32 + 72, "__LINKEDIT", 4 * 4096, 0, 0);
+        LittleEndian::write_u32(&mut macho[CODE_SIGNATURE_COMMAND + 8..], 0);
+
         let entitlements = Dictionary::new();
-        let config = MachOSigningConfig::new("com.example.test", "TEAMID", &entitlements, None);
+        let signed =
+            sign_macho_data(Path::new("StaleBinary"), &macho, &config(&entitlements)).unwrap();
+        let (dataoff, datasize) = code_signature_range(&signed, CODE_SIGNATURE_COMMAND);
+        assert_eq!(dataoff, 4 * 4096);
+        assert_eq!(signed.len(), dataoff + datasize);
+    }
 
-        let signed = sign_macho_data(Path::new("HeaderPaddedBinary"), &macho, &config).unwrap();
+    #[test]
+    fn allocates_code_signature_command_when_headerpad_exists() {
+        let entitlements = Dictionary::new();
+        let signed = sign_macho_data(
+            Path::new("HeaderPaddedBinary"),
+            &macho_without_signature(128, 0),
+            &config(&entitlements),
+        )
+        .unwrap();
 
-        let code_sig_cmd = 32 + 152 + 72;
+        let command = 32 + 152 + 72;
         assert_eq!(
-            LittleEndian::read_u32(&signed[code_sig_cmd..code_sig_cmd + 4]),
+            LittleEndian::read_u32(&signed[command..]),
             LC_CODE_SIGNATURE
         );
 
-        let dataoff = LittleEndian::read_u32(&signed[code_sig_cmd + 8..code_sig_cmd + 12]) as usize;
-        let datasize =
-            LittleEndian::read_u32(&signed[code_sig_cmd + 12..code_sig_cmd + 16]) as usize;
-        let linkedit_cmd = 32 + 152;
-        let linkedit_filesize =
-            LittleEndian::read_u64(&signed[linkedit_cmd + 48..linkedit_cmd + 56]);
-
+        let (dataoff, datasize) = code_signature_range(&signed, command);
+        let linkedit_filesize = LittleEndian::read_u64(&signed[32 + 152 + 48..]);
         assert_eq!(dataoff % CODE_SIGNATURE_ALIGNMENT, 0);
         assert!(datasize > 0);
         assert_eq!(signed.len(), dataoff + datasize);
         assert_eq!(linkedit_filesize as usize, signed.len() - 512);
         assert_eq!(
-            BigEndian::read_u32(&signed[dataoff..dataoff + 4]),
+            BigEndian::read_u32(&signed[dataoff..]),
             CSMAGIC_EMBEDDED_SIGNATURE
         );
     }
 
     #[test]
     fn refuses_to_add_code_signature_command_without_headerpad() {
-        let macho = minimal_macho_without_signature(0);
         let entitlements = Dictionary::new();
-        let config = MachOSigningConfig::new("com.example.test", "TEAMID", &entitlements, None);
-
-        let err = sign_macho_data(Path::new("TightBinary"), &macho, &config).unwrap_err();
+        let error = sign_macho_data(
+            Path::new("TightBinary"),
+            &macho_without_signature(0, 0),
+            &config(&entitlements),
+        )
+        .unwrap_err();
 
         assert!(matches!(
-            err,
+            error,
             CodeSignError::NeedsCodeSignatureAllocation { .. }
         ));
     }
 
-    fn minimal_macho_with_empty_signature() -> Vec<u8> {
-        let sizeofcmds = 72 + 72 + 16;
-        let dataoff = 512usize;
-        let mut data = vec![0; dataoff];
+    #[test]
+    fn zerofill_sections_do_not_end_the_header_padding() {
+        // section_64's flags sit at +64: a zerofill section right after the commands takes no file space.
+        const S_ZEROFILL: u32 = 0x1;
+        let mut macho = macho_without_signature(0, S_ZEROFILL);
+        macho[32 + 152 + 72] = 0;
 
-        LittleEndian::write_u32(&mut data[0..4], MH_MAGIC_64);
-        LittleEndian::write_i32(&mut data[4..8], CPU_TYPE_ARM64_TEST);
-        LittleEndian::write_i32(&mut data[8..12], 0);
-        LittleEndian::write_u32(&mut data[12..16], MH_EXECUTE);
-        LittleEndian::write_u32(&mut data[16..20], 3);
-        LittleEndian::write_u32(&mut data[20..24], sizeofcmds as u32);
-
-        write_segment_64(&mut data, 32, "__TEXT", 0, dataoff as u64);
-        write_segment_64(&mut data, 32 + 72, "__LINKEDIT", dataoff as u64, 0);
-
-        let code_sig_cmd = 32 + 72 + 72;
-        LittleEndian::write_u32(&mut data[code_sig_cmd..code_sig_cmd + 4], LC_CODE_SIGNATURE);
-        LittleEndian::write_u32(
-            &mut data[code_sig_cmd + 4..code_sig_cmd + 8],
-            LINKEDIT_DATA_COMMAND_SIZE as u32,
-        );
-        LittleEndian::write_u32(
-            &mut data[code_sig_cmd + 8..code_sig_cmd + 12],
-            dataoff as u32,
-        );
-        LittleEndian::write_u32(&mut data[code_sig_cmd + 12..code_sig_cmd + 16], 0);
-
-        data
+        let entitlements = Dictionary::new();
+        sign_macho_data(Path::new("ZerofillBinary"), &macho, &config(&entitlements)).unwrap();
     }
 
-    fn minimal_macho_without_signature(headerpad: usize) -> Vec<u8> {
-        let sizeofcmds = 152 + 72;
-        let content_offset = 32 + sizeofcmds + headerpad;
-        let linkedit_offset = 512usize;
-        let mut data = vec![0; linkedit_offset + 33];
+    #[test]
+    fn linkedit_overlapping_the_load_commands_is_an_error() {
+        let mut macho = test_macho();
+        write_segment_64(&mut macho, 32 + 72, "__LINKEDIT", 0, 0, 0);
+        LittleEndian::write_u32(&mut macho[CODE_SIGNATURE_COMMAND + 8..], 0);
 
-        LittleEndian::write_u32(&mut data[0..4], MH_MAGIC_64);
-        LittleEndian::write_i32(&mut data[4..8], CPU_TYPE_ARM64_TEST);
-        LittleEndian::write_i32(&mut data[8..12], 0);
-        LittleEndian::write_u32(&mut data[12..16], MH_EXECUTE);
-        LittleEndian::write_u32(&mut data[16..20], 2);
-        LittleEndian::write_u32(&mut data[20..24], sizeofcmds as u32);
-
-        write_segment_64_with_section(
-            &mut data,
-            32,
-            "__TEXT",
-            0,
-            linkedit_offset as u64,
-            content_offset as u32,
-            1,
-        );
-        write_segment_64(
-            &mut data,
-            32 + 152,
-            "__LINKEDIT",
-            linkedit_offset as u64,
-            33,
-        );
-
-        data[content_offset] = 0xaa;
-        data[linkedit_offset] = 0xbb;
-        data
+        let entitlements = Dictionary::new();
+        let error =
+            sign_macho_data(Path::new("Overlapping"), &macho, &config(&entitlements)).unwrap_err();
+        assert!(matches!(error, CodeSignError::MachO { .. }));
     }
 
-    fn write_segment_64(data: &mut [u8], offset: usize, name: &str, fileoff: u64, filesize: u64) {
-        LittleEndian::write_u32(&mut data[offset..offset + 4], LC_SEGMENT_64);
-        LittleEndian::write_u32(&mut data[offset + 4..offset + 8], 72);
-        data[offset + 8..offset + 8 + name.len()].copy_from_slice(name.as_bytes());
-        LittleEndian::write_u64(&mut data[offset + 24..offset + 32], 0);
-        LittleEndian::write_u64(
-            &mut data[offset + 32..offset + 40],
-            page_ceil(filesize as usize) as u64,
-        );
-        LittleEndian::write_u64(&mut data[offset + 40..offset + 48], fileoff);
-        LittleEndian::write_u64(&mut data[offset + 48..offset + 56], filesize);
-        LittleEndian::write_u32(&mut data[offset + 64..offset + 68], 0);
+    #[test]
+    fn signatures_past_the_end_of_the_file_are_an_error() {
+        let mut macho = test_macho();
+        LittleEndian::write_u32(&mut macho[CODE_SIGNATURE_COMMAND + 8..], 0xffff_ff00);
+        LittleEndian::write_u32(&mut macho[CODE_SIGNATURE_COMMAND + 12..], 1);
+
+        let entitlements = Dictionary::new();
+        let error =
+            sign_macho_data(Path::new("FarAway"), &macho, &config(&entitlements)).unwrap_err();
+        assert!(matches!(error, CodeSignError::MachO { .. }));
     }
 
-    fn write_segment_64_with_section(
-        data: &mut [u8],
-        offset: usize,
-        name: &str,
-        fileoff: u64,
-        filesize: u64,
-        section_offset: u32,
-        section_size: u64,
-    ) {
-        LittleEndian::write_u32(&mut data[offset..offset + 4], LC_SEGMENT_64);
-        LittleEndian::write_u32(&mut data[offset + 4..offset + 8], 152);
-        data[offset + 8..offset + 8 + name.len()].copy_from_slice(name.as_bytes());
-        LittleEndian::write_u64(&mut data[offset + 24..offset + 32], 0);
-        LittleEndian::write_u64(
-            &mut data[offset + 32..offset + 40],
-            page_ceil(filesize as usize) as u64,
-        );
-        LittleEndian::write_u64(&mut data[offset + 40..offset + 48], fileoff);
-        LittleEndian::write_u64(&mut data[offset + 48..offset + 56], filesize);
-        LittleEndian::write_u32(&mut data[offset + 64..offset + 68], 1);
+    #[test]
+    fn huge_fat_alignments_are_an_error() {
+        let thin = test_macho();
+        let mut macho = fat(&[(CPU_TYPE_ARM64, &thin)]);
+        BigEndian::write_u32(&mut macho[8 + 16..], 63);
 
-        let section = offset + 72;
-        LittleEndian::write_u64(&mut data[section + 32..section + 40], 0);
-        LittleEndian::write_u64(&mut data[section + 40..section + 48], section_size);
-        LittleEndian::write_u32(&mut data[section + 48..section + 52], section_offset);
-        LittleEndian::write_u32(&mut data[section + 68..section + 72], 0);
+        let entitlements = Dictionary::new();
+        let error =
+            sign_macho_data(Path::new("Aligned"), &macho, &config(&entitlements)).unwrap_err();
+        assert!(matches!(error, CodeSignError::MachO { .. }));
+    }
+
+    #[test]
+    fn reads_entitlements_back_from_thin_and_fat_signatures() {
+        let entitlements = |bundle_id: &str| {
+            Dictionary::from_iter([
+                (
+                    "application-identifier",
+                    Value::from(format!("TEAMID.{bundle_id}")),
+                ),
+                ("get-task-allow", Value::Boolean(true)),
+            ])
+        };
+        let (arm64, armv7) = (entitlements("arm64"), entitlements("armv7"));
+        let path = Path::new("Entitled");
+        let sign =
+            |entitlements| sign_macho_data(path, &test_macho(), &config(entitlements)).unwrap();
+        let (arm64_slice, armv7_slice) = (sign(&arm64), sign(&armv7));
+        let fat_signed = sign_macho_data(
+            path,
+            &fat(&[
+                (CPU_TYPE_ARM64, &test_macho()),
+                (CPU_TYPE_ARM64, &test_macho()),
+            ]),
+            &config(&arm64),
+        )
+        .unwrap();
+
+        assert_eq!(
+            parse_macho_entitlements(path, &arm64_slice).unwrap(),
+            Some(arm64.clone())
+        );
+        assert_eq!(
+            parse_macho_entitlements(path, &fat_signed).unwrap(),
+            Some(arm64.clone())
+        );
+        // The arm64 slice wins even when it comes second.
+        let mixed = fat(&[
+            (CPU_TYPE_ARMV7, &armv7_slice),
+            (CPU_TYPE_ARM64, &arm64_slice),
+        ]);
+        assert_eq!(parse_macho_entitlements(path, &mixed).unwrap(), Some(arm64));
+        let unsigned_arm64 = fat(&[
+            (CPU_TYPE_ARMV7, &armv7_slice),
+            (CPU_TYPE_ARM64, &test_macho()),
+        ]);
+        assert_eq!(
+            parse_macho_entitlements(path, &unsigned_arm64).unwrap(),
+            Some(armv7)
+        );
+
+        assert_eq!(parse_macho_entitlements(path, &test_macho()).unwrap(), None);
+        assert!(parse_macho_entitlements(path, b"nope").is_err());
     }
 }

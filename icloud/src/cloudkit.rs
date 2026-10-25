@@ -1,4 +1,4 @@
-use crate::account::{CloudKitToken, Dsid, MmeAuthToken};
+use crate::account::{CloudKitToken, DSID, MmeAuthToken};
 use adi::proxy::{ADIError, ADIResult};
 use grandslam::AccountHTTPSession;
 use reqwest::{Method, RequestBuilder};
@@ -15,17 +15,17 @@ pub enum Database {
 impl Database {
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Private => "private",
-            Self::Shared => "shared",
-            Self::Public => "public",
+            Database::Private => "private",
+            Database::Shared => "shared",
+            Database::Public => "public",
         }
     }
 }
 
 #[derive(Debug, Clone, Copy)]
-pub struct Container<'a> {
-    pub identifier: &'a str,
-    pub bundle_id: &'a str,
+pub struct Container<'lt> {
+    pub identifier: &'lt str,
+    pub bundle_id: &'lt str,
     pub database: Database,
 }
 
@@ -38,9 +38,15 @@ pub const CLOUD_DOCS: Container<'static> = Container {
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(transparent)]
-pub struct UserId(String);
+pub struct UserID(String);
 
-impl AsRef<str> for UserId {
+impl From<String> for UserID {
+    fn from(value: String) -> Self {
+        UserID(value)
+    }
+}
+
+impl AsRef<str> for UserID {
     fn as_ref(&self) -> &str {
         &self.0
     }
@@ -55,7 +61,13 @@ pub enum ContainerInitError {
     #[error("Cannot parse CloudKit initialization: {0}")]
     Parsing(#[from] serde_json::Error),
     #[error("CloudKit returned an empty user identifier")]
-    EmptyUserId,
+    EmptyUserID,
+}
+
+#[derive(Deserialize)]
+struct CKAppInitResponse {
+    #[serde(rename = "cloudKitUserId")]
+    user_id: UserID,
 }
 
 impl Container<'_> {
@@ -64,37 +76,34 @@ impl Container<'_> {
     pub async fn initialize(
         &self,
         session: &AccountHTTPSession<'_, '_>,
-        dsid: &Dsid,
+        ds_id: &DSID,
         token: &MmeAuthToken,
-    ) -> Result<UserId, ContainerInitError> {
-        #[derive(Deserialize)]
-        struct Response {
-            #[serde(rename = "cloudKitUserId")]
-            user_id: UserId,
-        }
-
+    ) -> Result<UserID, ContainerInitError> {
         let request = session.anisette_request_builder(
             Method::POST,
             "https://setup.icloud.com/setup/ck/v1/ckAppInit",
         )?;
+
         let response = self
-            .request_headers(request)
+            .add_request_headers(request)
             .header("Accept", "application/json")
-            .basic_auth(dsid.as_ref(), Some(token.as_ref()))
+            .basic_auth(ds_id.as_ref(), Some(token.as_ref()))
             .query(&[("container", self.identifier)])
             .send()
             .await?
             .error_for_status()?
             .bytes()
             .await?;
-        let response: Response = serde_json::from_slice(&response)?;
+
+        let response: CKAppInitResponse = serde_json::from_slice(&response)?;
         if response.user_id.0.is_empty() {
-            return Err(ContainerInitError::EmptyUserId);
+            Err(ContainerInitError::EmptyUserID)
+        } else {
+            Ok(response.user_id)
         }
-        Ok(response.user_id)
     }
 
-    fn request_headers(&self, request: RequestBuilder) -> RequestBuilder {
+    fn add_request_headers(&self, request: RequestBuilder) -> RequestBuilder {
         request
             .header("X-CloudKit-BundleId", self.bundle_id)
             .header("X-CloudKit-ContainerId", self.identifier)
@@ -115,18 +124,18 @@ impl Container<'_> {
 pub struct CloudKitSession<'lt, 'adi, 'container> {
     pub http_session: AccountHTTPSession<'lt, 'adi>,
     pub container: Container<'container>,
-    pub user_id: UserId,
-    token: CloudKitToken,
+    pub user_id: UserID,
+    pub token: CloudKitToken,
 }
 
 impl<'lt, 'adi, 'container> CloudKitSession<'lt, 'adi, 'container> {
     pub fn new(
         http_session: AccountHTTPSession<'lt, 'adi>,
         container: Container<'container>,
-        user_id: UserId,
+        user_id: UserID,
         token: CloudKitToken,
     ) -> Self {
-        Self {
+        CloudKitSession {
             http_session,
             container,
             user_id,
@@ -149,7 +158,7 @@ impl<'lt, 'adi, 'container> CloudKitSession<'lt, 'adi, 'container> {
     pub fn cloudkit_request_builder(&self, method: Method, url: &str) -> ADIResult<RequestBuilder> {
         Ok(self
             .container
-            .request_headers(self.anisette_request_builder(method, url)?)
+            .add_request_headers(self.anisette_request_builder(method, url)?)
             .header("X-CloudKit-UserId", self.user_id.as_ref())
             .header("X-CloudKit-AuthToken", self.token.as_ref())
             .header("Accept", "application/x-protobuf")

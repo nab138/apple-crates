@@ -3,7 +3,7 @@ use crate::backend::developer::keychain::{token_is_near_expiry, DeveloperAccount
 use crate::backend::{BackendError, BackendResult};
 use crate::domain::{AdiBackendKind, MachineIdentity};
 use grandslam::http_session::AnisetteHTTPSession;
-use grandslam::AccountHTTPSession;
+use grandslam::{AccountHTTPSession, MasterToken};
 use std::future::Future;
 use std::pin::Pin;
 use xcode::{XcodeSession, XCODE_BUNDLE_INFORMATION};
@@ -44,11 +44,11 @@ where
         AccountHTTPSession::new(anisette_session, session.auth_token.alt_dsid.clone());
     let xcode_token = if token_is_near_expiry(session.xcode_token.expiry_epoch_millis) {
         account_session
-            .get_app_token(
-                &session.auth_token.idms_token,
-                &session.auth_token.session_key,
-                &session.auth_token.cookie,
-            )
+            .get_app_token(&MasterToken::new(
+                session.auth_token.idms_token.clone(),
+                session.auth_token.session_key.clone(),
+                session.auth_token.cookie.clone(),
+            ))
             .await
             .map_err(|error| {
                 BackendError::AppleAuth(format!("Failed to refresh the Xcode app token: {error}"))

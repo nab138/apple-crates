@@ -1,5 +1,3 @@
-extern crate core;
-
 use adi::calls::{
     ADIMessage, GetAllProvisionedAccountsMessage, GetIDMSRoutingMessage,
     IsMachineProvisionedMessage, ProvisioningEndMessage, ProvisioningEraseMessage,
@@ -113,21 +111,27 @@ impl ADIProxy for ADIdProxy {
         ptm: &[u8],
         tk: &[u8],
     ) -> ADIResult<()> {
+        // The session is consumed even if the call fails, so forget it before
+        // sending: dropping it on the error path would panic.
+        let session_id = session.val;
+        mem::forget(session);
+
         let response = self.send(
             ADIPayload::new(ProvisioningEndMessage::MAGIC)
-                .push(session.val)
+                .push(session_id)
                 .push(ptm)
                 .push(tk),
         )?;
-        mem::forget(session);
         check_response(response.get_data(c"data"))?;
         Ok(())
     }
 
     fn destroy_provisioning_session(&self, session: ADIProvisioningSession) -> ADIResult<()> {
-        let response =
-            self.send(ADIPayload::new(ProvisioningSessionDestroyMessage::MAGIC).push(session.val))?;
+        let session_id = session.val;
         mem::forget(session);
+
+        let response =
+            self.send(ADIPayload::new(ProvisioningSessionDestroyMessage::MAGIC).push(session_id))?;
         check_response(response.get_data(c"data"))?;
         Ok(())
     }
@@ -260,51 +264,24 @@ impl_integer_traits!(i16);
 impl_integer_traits!(i32);
 impl_integer_traits!(i64);
 
+/// A big-endian u32 count, followed by the elements.
+fn encode_slice<T: ADIdEncodable>(elements: &[T]) -> Vec<u8> {
+    let mut data = (elements.len() as u32).to_be_bytes().to_vec();
+    for element in elements {
+        data.extend_from_slice(element.encode().as_ref());
+    }
+    data
+}
+
 impl<T: ADIdEncodable> ADIdEncodable for &[T] {
     fn encode(&self) -> impl AsRef<[u8]> {
-        let count = self.len();
-        let mut data: Vec<u8> = (count as u32).to_be_bytes().into();
-        if count >= 1 {
-            let ([elem], self2) = self.split_at(1) else {
-                unreachable!()
-            };
-
-            {
-                let elem = elem.encode();
-                let size = elem.as_ref().len();
-                data.reserve(size * count);
-                data.extend_from_slice(elem.as_ref());
-            }
-
-            for elem in self2 {
-                data.extend_from_slice(elem.encode().as_ref());
-            }
-        }
-        data
+        encode_slice(self)
     }
 }
 
 impl<T: ADIdEncodable> ADIdEncodable for Vec<T> {
     fn encode(&self) -> impl AsRef<[u8]> {
-        let count = self.len();
-        let mut data: Vec<u8> = (count as u32).to_be_bytes().into();
-        if count >= 1 {
-            let ([elem], self2) = self.split_at(1) else {
-                unreachable!()
-            };
-
-            {
-                let elem = elem.encode();
-                let size = elem.as_ref().len();
-                data.reserve(size * count);
-                data.extend_from_slice(elem.as_ref());
-            }
-
-            for elem in self2 {
-                data.extend_from_slice(elem.encode().as_ref());
-            }
-        }
-        data
+        encode_slice(self)
     }
 }
 
@@ -318,7 +295,6 @@ impl<T: ADIdDecodable> ADIdDecodable for Vec<T> {
             data = remaining;
             vec.push(elem);
         }
-        assert_eq!(vec.capacity(), length as usize);
         (vec, data)
     }
 }

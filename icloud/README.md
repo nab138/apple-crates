@@ -9,10 +9,10 @@ The implemented authentication steps are:
 1. Obtain `PasswordEquivalentToken` from a GrandSlam SRP authentication result.
    Antarctic may return a still-valid cached PET or renew one using CK; it does
    not submit this identifier to the master-token `apptokens` exchange.
-2. Build a MobileMe delegate request with `account::login_request_builder` and
-   submit it with `account::login`. The result wraps the returned service data.
+2. Build a MobileMe delegate request with `login_request_builder` and
+   submit it with `login`. The result wraps the returned service data.
 3. Extract the numeric DSID, `MmeAuthToken`, and `CloudKitToken` as needed.
-4. Call `cloudkit::CLOUD_DOCS.initialize` with the DSID and MobileMe token to
+4. Call `CLOUD_DOCS.initialize` with the DSID and MobileMe token to
    resolve the container-scoped user ID.
 5. Construct `CloudKitSession` with that ID and the CloudKit token. Its request
    builder is a low-level header builder; protobuf operations are not implemented.

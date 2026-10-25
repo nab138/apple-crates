@@ -1,13 +1,17 @@
+// The macros reach plist through this crate, so callers don't need to import it.
+#[doc(hidden)]
+pub use plist;
+
 #[macro_export]
 macro_rules! dict {
     {
         $($key:literal : $value:expr),* $(,)?
     } => {{
-        let mut dict = plist::Dictionary::new();
+        let mut dict = $crate::plist::Dictionary::new();
         $(
             dict.insert(
                 $key.to_string(),
-                plist::Value::from($value),
+                $crate::plist::Value::from($value),
             );
         )*
         dict
@@ -20,7 +24,7 @@ macro_rules! array {
         $($value:expr),* $(,)?
     ] => {{
         vec![
-            $(plist::Value::from($value),)*
+            $($crate::plist::Value::from($value),)*
         ]
     }};
 }

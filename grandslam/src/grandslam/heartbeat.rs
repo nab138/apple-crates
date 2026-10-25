@@ -1,12 +1,13 @@
 use super::account::AccountHTTPSession;
 use super::app::{AppToken, Token};
 use crate::http_session::{AppleError, parse_status};
-use crate::plist_request::plist_to_body;
+use crate::plist_request::dict_to_body;
 use adi::proxy::{ADIError, ADIResult};
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
 use chrono::{Local, SecondsFormat};
 use plist::{Dictionary, Value};
+use plist_macros::dict;
 use reqwest::{Method, RequestBuilder, StatusCode};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -41,7 +42,7 @@ pub enum AuthenticatedRequestError {
     InvalidURLBag,
     #[error("Network error: {0}")]
     Network(#[from] reqwest::Error),
-    #[error("Invalid server response")]
+    #[error("Invalid server response: {0}")]
     InvalidResponse(plist::Error),
 }
 
@@ -49,15 +50,17 @@ pub type AuthenticatedRequestResult<T> = Result<T, AuthenticatedRequestError>;
 
 #[derive(Debug, Error)]
 pub enum PostDataError {
-    #[error("Serialization failure! {0}")]
+    #[error("Cannot serialize the device data: {0}")]
     Serialization(#[from] plist::Error),
-    #[error("Failed to perform HTTP request! {0}")]
+    #[error("Network error: {0}")]
     Network(#[from] reqwest::Error),
-    #[error("Failed to perform the request! {0}")]
+    #[error("Cannot generate device authentication data: {0}")]
     Anisette(#[from] ADIError),
+    #[error("Apple rejected the check-in: {0}")]
+    Apple(#[from] AppleError),
     #[error("Check-in returned HTTP {0}")]
     HttpStatus(StatusCode),
-    #[error("Invalid URL bag.")]
+    #[error("Invalid URL bag")]
     InvalidURLBag,
 }
 
@@ -82,10 +85,10 @@ pub enum CheckInEvent {
 impl Serialize for CheckInEvent {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_str(match self {
-            Self::Liveness => "liveness",
-            Self::UpdateDeviceState => "update-device-state",
-            Self::SignOutAll => "signout-all",
-            Self::SignOutService(service) => match service {
+            CheckInEvent::Liveness => "liveness",
+            CheckInEvent::UpdateDeviceState => "update-device-state",
+            CheckInEvent::SignOutAll => "signout-all",
+            CheckInEvent::SignOutService(service) => match service {
                 Service::ICloud => "signout-icloud",
                 Service::ITunesStore => "signout-itunesstore",
                 Service::IMessage => "signout-imessage",
@@ -106,7 +109,6 @@ pub struct DeviceData {
     #[serde(rename = "dn")]
     pub device_name: Option<String>,
     pub event: Option<CheckInEvent>,
-    #[serde(rename = "imei")]
     pub imei: Option<String>,
     #[serde(rename = "loc")]
     pub locale: Option<String>,
@@ -209,21 +211,36 @@ impl<'lt, 'adi> HeartbeatHTTPSession<'lt, 'adi> {
             .and_then(Value::as_string)
             .ok_or(PostDataError::InvalidURLBag)?;
 
-        let mut request = Dictionary::new();
-        request.insert("Request".into(), post_data);
-        request.insert("Header".into(), Dictionary::new().into());
+        let request = dict! {
+            "Request": post_data,
+            "Header": Dictionary::new(),
+        };
 
         let response = self
             .heartbeat_request_builder(Method::POST, post_data_url)?
             .header("Content-Type", "text/x-xml-plist")
-            .body(plist_to_body(request.into()))
+            .body(dict_to_body(request))
             .send()
             .await?;
 
-        if response.status() != StatusCode::OK {
-            Err(PostDataError::HttpStatus(response.status()))
-        } else {
-            Ok(())
+        let status = response.status();
+        if status == StatusCode::OK {
+            return Ok(());
         }
+        // A rejected check-in may explain itself in a GrandSlam status dictionary.
+        let body = response.bytes().await?;
+        if let Ok(response) = plist::from_bytes::<Dictionary>(&body) {
+            let status_dict = response
+                .get("Response")
+                .and_then(Value::as_dictionary)
+                .unwrap_or(&response);
+            parse_status(
+                status_dict
+                    .get("Status")
+                    .and_then(Value::as_dictionary)
+                    .unwrap_or(status_dict),
+            )?;
+        }
+        Err(PostDataError::HttpStatus(status))
     }
 }

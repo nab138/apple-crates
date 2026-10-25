@@ -21,7 +21,7 @@ use crate::domain::{AdiBackendKind, DeveloperAccount, DeveloperDevice, MachineId
 use chrono::{DateTime, Local};
 use grandslam::bundle_information::AKD_BUNDLE_INFORMATION;
 use grandslam::http_session::AnisetteHTTPSession;
-use grandslam::{AccountHTTPSession, AuthOutcome, HeartbeatToken};
+use grandslam::{AccountHTTPSession, AuthOutcome, HeartbeatToken, MasterToken};
 use plist::{Dictionary, Value};
 use std::path::PathBuf;
 use std::time::{Duration, UNIX_EPOCH};
@@ -606,7 +606,8 @@ async fn perform_team_operation(
                     app_id_id,
                     team_id: team_id.into(),
                     name,
-                    features: app_id_update_features(&capabilities),
+                    features: Some(app_id_update_features(&capabilities)),
+                    entitlements: None,
                 }))
                 .await
                 .map_err(|error| {
@@ -956,7 +957,7 @@ async fn login_developer_account_async(
     };
     let account_session = AccountHTTPSession::new(anisette_session, alt_dsid.clone());
     let xcode_token = match account_session
-        .get_app_token(&idms_token, &session_key, &cookie)
+        .get_app_token(&MasterToken::new(idms_token.clone(), session_key.clone(), cookie.clone()))
         .await
     {
         Ok(token) => token,

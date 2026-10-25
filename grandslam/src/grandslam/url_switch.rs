@@ -1,33 +1,17 @@
 use crate::grandslam::parse_url_bag_response;
 use crate::http_session::{AppleError, HTTPSession, URLBagError};
 use reqwest::Method;
-use std::error::Error;
-use std::fmt::{Display, Formatter};
+use thiserror::Error;
 
-#[derive(Debug)]
+#[derive(Debug, Error)]
 pub enum URLSwitchingError {
-    Reqwest(reqwest::Error),
+    #[error("Failed to connect to server: {0}")]
+    Reqwest(#[from] reqwest::Error),
+    #[error("Failed to perform the URL switch: {0}")]
     AppleError(AppleError),
-    URLBag(URLBagError),
+    #[error("Failed to parse the provided URL bag: {0}")]
+    URLBag(#[from] URLBagError),
 }
-
-impl Display for URLSwitchingError {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
-        match self {
-            URLSwitchingError::Reqwest(err) => {
-                write!(f, "Failed to connect to server: {err}")
-            }
-            URLSwitchingError::AppleError(err) => {
-                write!(f, "Failed to perform the URL switch: {err}")
-            }
-            URLSwitchingError::URLBag(err) => {
-                write!(f, "Failed to parse the provided URL bag: {err}")
-            }
-        }
-    }
-}
-
-impl Error for URLSwitchingError {}
 
 /// Fetches a replacement URL bag from the original bag lookup URL.
 /// `idata` is the opaque data from `AuthOutcome::UrlSwitchingRequired`, not a URL.
@@ -40,15 +24,12 @@ pub async fn url_switch(
         .request_builder(Method::GET, bag_lookup_url)
         .query(&[("idata", idata)])
         .send()
-        .await
-        .map_err(URLSwitchingError::Reqwest)?
-        .error_for_status()
-        .map_err(URLSwitchingError::Reqwest)?
+        .await?
+        .error_for_status()?
         .bytes()
-        .await
-        .map_err(URLSwitchingError::Reqwest)?;
+        .await?;
 
-    let url_bag = parse_url_bag_response(url_bag_response).map_err(URLSwitchingError::URLBag)?;
+    let url_bag = parse_url_bag_response(&url_bag_response)?;
 
     http_session.url_switch(url_bag);
 

@@ -2,66 +2,71 @@ use apple_codesign_quick::{
     BundleSigningSettings, CodeSignError, ProvisioningProfile, Result, RustCryptoCmsSigner,
     sign_bundle,
 };
-use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 
-fn main() -> Result<()> {
-    let Some(args) = CliArgs::parse()? else {
-        print_usage();
-        return Ok(());
-    };
+fn main() -> ExitCode {
+    let result = CliArgs::parse().and_then(|args| match args {
+        Some(args) => sign(&args),
+        None => {
+            print_usage();
+            Ok(())
+        }
+    });
 
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("apple-codesign-quick: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn sign(args: &CliArgs) -> Result<()> {
     let mobileprovision = read_file(&args.mobileprovision)?;
     let profile = ProvisioningProfile::parse(&mobileprovision)?;
     let private_key = read_der_or_pem(&args.private_key, &["PRIVATE KEY", "RSA PRIVATE KEY"])?;
     let certificate = read_der_or_pem(&args.certificate, &["CERTIFICATE"])?;
-    let mut certificate_chain =
-        Vec::with_capacity(args.certificate_chain.len() + profile.certificate_chain_der().len());
+    let certificate_chain: Result<Vec<_>> = args
+        .certificate_chain
+        .iter()
+        .map(|path| read_der_or_pem(path, &["CERTIFICATE"]))
+        .chain(profile.certificate_chain_der().iter().cloned().map(Ok))
+        .collect();
+    let certificate_chain = certificate_chain?;
+    let signer = RustCryptoCmsSigner::from_der(&private_key, &certificate, &certificate_chain)?;
 
-    for certificate in &args.certificate_chain {
-        certificate_chain.push(read_der_or_pem(certificate, &["CERTIFICATE"])?);
-    }
-    certificate_chain.extend(profile.certificate_chain_der().iter().cloned());
-
-    let signer = RustCryptoCmsSigner::from_der(
-        &private_key,
-        &certificate,
-        certificate_chain.iter().map(Vec::as_slice),
-    )?;
-
-    let team_id = args
-        .team_id
-        .as_deref()
-        .unwrap_or_else(|| profile.team_id())
-        .to_string();
-    let mut settings =
-        BundleSigningSettings::new(team_id, profile.entitlements().clone(), Some(&signer));
-    settings.embedded_mobileprovision = Some(&mobileprovision);
-    let nested_profiles = args
+    let nested_profiles: Result<Vec<_>> = args
         .profiles_by_bundle_id
         .iter()
         .map(|(bundle_id, path)| {
             let data = read_file(path)?;
-            let profile = ProvisioningProfile::parse(&data)?;
-            let entitlements = profile.entitlements().clone();
-            Ok((bundle_id.clone(), data, entitlements))
+            let entitlements = ProvisioningProfile::parse(&data)?.entitlements().clone();
+            Ok((bundle_id, data, entitlements))
         })
-        .collect::<Result<Vec<_>>>()?;
-    settings.embedded_mobileprovisions_by_bundle_id = nested_profiles
-        .iter()
-        .map(|(bundle_id, data, _)| (bundle_id.clone(), data.as_slice()))
-        .collect::<BTreeMap<_, _>>();
-    settings.entitlements_by_bundle_id = nested_profiles
-        .iter()
-        .map(|(bundle_id, _, entitlements)| (bundle_id.clone(), entitlements.clone()))
         .collect();
+    let nested_profiles = nested_profiles?;
+
+    let team_id = args.team_id.as_deref().unwrap_or(profile.team_id());
+    let mut settings =
+        BundleSigningSettings::new(team_id, profile.entitlements().clone(), Some(&signer));
+    settings.embedded_mobileprovision = Some(&mobileprovision);
+    for (bundle_id, data, entitlements) in &nested_profiles {
+        settings
+            .embedded_mobileprovisions_by_bundle_id
+            .insert(bundle_id.to_string(), data);
+        settings
+            .entitlements_by_bundle_id
+            .insert(bundle_id.to_string(), entitlements.clone());
+    }
     if let Some(reservation) = args.cms_blob_reservation {
         settings.cms_blob_reservation = reservation;
     }
 
-    sign_bundle(args.bundle, &settings)
+    sign_bundle(&args.bundle, &settings)
 }
 
 #[derive(Debug)]
@@ -132,7 +137,7 @@ impl CliArgs {
             }
         }
 
-        Ok(Some(Self {
+        Ok(Some(CliArgs {
             bundle: required_path(bundle, "--bundle")?,
             certificate: required_path(certificate, "--certificate")?,
             private_key: required_path(private_key, "--private-key")?,

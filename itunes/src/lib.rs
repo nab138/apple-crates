@@ -1,3 +1,3 @@
-pub mod itunes;
+mod itunes;
 
 pub use itunes::*;

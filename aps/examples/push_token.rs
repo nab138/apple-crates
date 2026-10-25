@@ -1,12 +1,13 @@
 //! cargo run -p aps --example push_token -- STATE.plist [--check-connection]
 use aps::{ActivationDevice, PushConnection, PushIdentity, PushToken, WindowsActivationSigner};
 use plist::Data;
-use rsa::{
-    RsaPrivateKey,
-    pkcs8::{DecodePrivateKey, EncodePrivateKey},
-};
+use rsa::RsaPrivateKey;
+use rsa::pkcs8::{DecodePrivateKey, EncodePrivateKey};
 use serde::{Deserialize, Serialize};
-use std::{fs, io, path::PathBuf, time::Duration};
+use std::fs;
+use std::io;
+use std::path::PathBuf;
+use std::time::Duration;
 use thiserror::Error;
 
 #[derive(Debug, Error)]

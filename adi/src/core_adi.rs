@@ -27,6 +27,9 @@ pub struct CoreADIParameters {
 }
 
 pub trait CoreADIProxy {
+    /// # Safety
+    /// `parameters` must point to a parameter block whose payload is readable for `input_size`
+    /// bytes and writable for `output_size` bytes, since the result is written back in place.
     unsafe fn dispatch(&self, function_code: u32, parameters: *const CoreADIParameters) -> i32;
 }
 
@@ -79,6 +82,14 @@ impl<T: CoreADIProxy + ?Sized> CoreADIProxyHelper for T {
     }
 }
 
+fn check_status(status: i32) -> ADIResult<()> {
+    if status < 0 {
+        Err(status.into())
+    } else {
+        Ok(())
+    }
+}
+
 #[inline]
 unsafe fn option_slice_from_raw_parts<'lt, T>(data: *const T, len: usize) -> Option<&'lt [T]> {
     if len > 0 {
@@ -90,8 +101,8 @@ unsafe fn option_slice_from_raw_parts<'lt, T>(data: *const T, len: usize) -> Opt
 
 impl<T: CoreADIProxyHelper + ?Sized> CoreADIADIProxy for T {
     fn initialize(&self) -> ADIResult<()> {
-        let err = self.dispatch_message(InitializeMessage {})?;
-        if err < 0 { Err(err.into()) } else { Ok(()) }
+        self.dispatch_message(InitializeMessage {})
+            .and_then(check_status)
     }
 
     fn is_machine_provisioned(&self, ds_id: i64) -> ADIResult<bool> {
@@ -162,34 +173,37 @@ impl<T: CoreADIProxyHelper + ?Sized> CoreADIADIProxy for T {
         ptm: &[u8],
         tk: &[u8],
     ) -> ADIResult<()> {
-        let err = self.dispatch_message(ProvisioningEndMessage {
-            session: session.val,
+        // The session is consumed even if the call fails, so forget it before
+        // dispatching: dropping it on the error path would panic.
+        let session_id = session.val;
+        std::mem::forget(session);
+
+        self.dispatch_message(ProvisioningEndMessage {
+            session: session_id,
             ptm_ptr: ptm.as_ptr(),
             ptm_length: ptm.len() as u32,
             tk_ptr: tk.as_ptr(),
             tk_length: tk.len() as u32,
-        })?;
-        std::mem::forget(session);
-
-        if err < 0 { Err(err.into()) } else { Ok(()) }
+        })
+        .and_then(check_status)
     }
 
     fn destroy_provisioning_session(&self, session: ADIProvisioningSession) -> ADIResult<()> {
-        let err = self.dispatch_message(ProvisioningSessionDestroyMessage {
-            session: session.val,
-        })?;
+        let session_id = session.val;
         std::mem::forget(session);
 
-        if err < 0 { Err(err.into()) } else { Ok(()) }
+        self.dispatch_message(ProvisioningSessionDestroyMessage {
+            session: session_id,
+        })
+        .and_then(check_status)
     }
 
     fn set_idms_routing(&self, ds_id: i64, routing_info: u64) -> ADIResult<()> {
-        let err = self.dispatch_message(SetIDMSRoutingMessage {
+        self.dispatch_message(SetIDMSRoutingMessage {
             ds_id,
             idms_routing: routing_info,
-        })?;
-
-        if err < 0 { Err(err.into()) } else { Ok(()) }
+        })
+        .and_then(check_status)
     }
 
     fn get_idms_routing(&self, ds_id: i64) -> ADIResult<u64> {
@@ -247,9 +261,8 @@ impl<T: CoreADIProxyHelper + ?Sized> CoreADIADIProxy for T {
     }
 
     fn erase_provisioning(&self, ds_id: i64) -> ADIResult<()> {
-        let err = self.dispatch_message(ProvisioningEraseMessage { ds_id })?;
-
-        if err < 0 { Err(err.into()) } else { Ok(()) }
+        self.dispatch_message(ProvisioningEraseMessage { ds_id })
+            .and_then(check_status)
     }
 
     fn request_otp(&self, ds_id: i64) -> ADIResult<(ADIBuffer<'_, u8>, ADIBuffer<'_, u8>)> {
@@ -321,27 +334,24 @@ impl<T: CoreADIProxyHelper + ?Sized> CoreADIADIProxy for T {
     }
 
     fn finalize(&self) -> ADIResult<()> {
-        let err = self.dispatch_message(TearDownLibraryMessage {})?;
-
-        if err < 0 { Err(err.into()) } else { Ok(()) }
+        self.dispatch_message(TearDownLibraryMessage {})
+            .and_then(check_status)
     }
 
     fn set_provisioning_path(&self, path: &CStr) -> ADIResult<()> {
-        let err = self.dispatch_message(android::SetProvisioningPathMessage {
+        self.dispatch_message(android::SetProvisioningPathMessage {
             provisioning_path: path.as_ptr(),
-        })?;
-
-        if err < 0 { Err(err.into()) } else { Ok(()) }
+        })
+        .and_then(check_status)
     }
 
     fn set_android_id(&self, id: &str) -> ADIResult<()> {
         assert_eq!(id.len(), 16, "The identifier must be 16 characters long.");
-        let err = self.dispatch_message(android::SetAndroidIDMessage {
+        self.dispatch_message(android::SetAndroidIDMessage {
             android_id_ptr: id.as_ptr(),
             android_id_len: id.len() as u32,
-        })?;
-
-        if err < 0 { Err(err.into()) } else { Ok(()) }
+        })
+        .and_then(check_status)
     }
 
     fn generate_2fa_code(&self, ds_id: i64) -> ADIResult<u32> {
@@ -400,22 +410,14 @@ impl<T: CoreADIADIProxy> ADIProxy for T {
 
     fn get_all_provisioned_accounts(&self) -> ADIResult<Vec<ADIAccount>> {
         let coreadi_accounts = <Self as CoreADIADIProxy>::get_all_provisioned_accounts(self)?;
-        let accounts: Vec<ADIAccount> = unsafe {
-            coreadi_accounts.iter().map(
-                |&CoreADIAccount {
-                     ds_id,
-                     mid_len,
-                     otp_len,
-                     mid_ptr,
-                     otp_ptr,
-                 }| ADIAccount {
-                    ds_id,
-                    mid: slice::from_raw_parts(mid_ptr, mid_len as usize).to_vec(),
-                    otp: slice::from_raw_parts(otp_ptr, otp_len as usize).to_vec(),
-                },
-            )
-        }
-        .collect();
+        let accounts: Vec<ADIAccount> = coreadi_accounts
+            .iter()
+            .map(|account| ADIAccount {
+                ds_id: account.ds_id,
+                mid: account.mid().to_vec(),
+                otp: account.otp().to_vec(),
+            })
+            .collect();
         self.dispose_account_storage(coreadi_accounts)?;
         Ok(accounts)
     }
@@ -453,8 +455,11 @@ impl<T: CoreADIADIProxy> ADIProxy for T {
     fn synchronize(&self, ds_id: i64, sim: &[u8]) -> ADIResult<(Vec<u8>, Vec<u8>)> {
         let (mid_buf, srm_buf) = <Self as CoreADIADIProxy>::synchronize(self, ds_id, sim)?;
         let (mid, srm) = (mid_buf.to_vec(), srm_buf.to_vec());
-        self.dispose(mid_buf).and_then(|()| self.dispose(srm_buf))?;
-        Ok((mid, srm))
+
+        // Dispose of both, even if the first fails: an undisposed buffer panics when dropped.
+        let mid_disposal = self.dispose(mid_buf);
+        let srm_disposal = self.dispose(srm_buf);
+        mid_disposal.and(srm_disposal).map(|()| (mid, srm))
     }
 
     fn erase_provisioning(&self, ds_id: i64) -> ADIResult<()> {
@@ -464,8 +469,10 @@ impl<T: CoreADIADIProxy> ADIProxy for T {
     fn request_otp(&self, ds_id: i64) -> ADIResult<(Vec<u8>, Vec<u8>)> {
         let (mid_buf, otp_buf) = <Self as CoreADIADIProxy>::request_otp(self, ds_id)?;
         let (mid, otp) = (mid_buf.to_vec(), otp_buf.to_vec());
-        self.dispose(mid_buf).and_then(|()| self.dispose(otp_buf))?;
-        Ok((mid, otp))
+
+        let mid_disposal = self.dispose(mid_buf);
+        let otp_disposal = self.dispose(otp_buf);
+        mid_disposal.and(otp_disposal).map(|()| (mid, otp))
     }
 
     fn set_provisioning_path(&self, path: &CStr) -> ADIResult<()> {

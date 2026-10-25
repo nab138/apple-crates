@@ -1,5 +1,5 @@
 use super::account::{AccountHTTPSession, IdmsToken};
-use crate::http_session::AppleError;
+use crate::http_session::{AppleError, parse_status};
 use adi::proxy::{ADIError, ADIResult};
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
@@ -9,7 +9,7 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum ValidateCodeError {
-    #[error("The provided code is not valid.")]
+    #[error("The provided code is not valid")]
     InvalidCode,
     #[error("Could not validate the code: {0}")]
     Apple(#[from] AppleError),
@@ -88,24 +88,11 @@ impl<'lt, 'adi> IdentityHTTPSession<'lt, 'adi> {
         }
 
         let response_plist: Dictionary = plist::from_bytes(&response.bytes().await?)?;
-        let code = response_plist
-            .get("ec")
-            .and_then(Value::as_signed_integer)
-            .ok_or_else(|| ValidateCodeError::InvalidResponse(response_plist.clone()))?;
 
-        match code {
-            0 => Ok(()),
-            -21669 => Err(ValidateCodeError::InvalidCode),
-            code => Err(AppleError {
-                subcode: response_plist.get("sec").and_then(Value::as_signed_integer),
-                code,
-                message: response_plist
-                    .get("em")
-                    .and_then(Value::as_string)
-                    .unwrap_or("Unknown validation error")
-                    .to_owned(),
-            }
-            .into()),
+        match response_plist.get("ec").and_then(Value::as_signed_integer) {
+            None => Err(ValidateCodeError::InvalidResponse(response_plist)),
+            Some(-21669) => Err(ValidateCodeError::InvalidCode),
+            Some(_) => parse_status(&response_plist).map_err(ValidateCodeError::Apple),
         }
     }
 }

@@ -1,34 +1,25 @@
-use crate::{
-    PushIdentity,
-    activation::sign_sha1,
-    protocol::{Command, CourierError, FrameReader, Message, TIMEOUT},
-};
+use crate::activation::sign_sha1;
+use crate::protocol::{Command, CourierError, Frame, FrameReader, Message, TIMEOUT};
+use crate::{APPLE_ROOT_CA, PushIdentity};
 use bytes::Bytes;
 use plist::{Dictionary, Value};
 use reqwest::Client;
 use rsa::rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
-use std::{
-    fmt, io,
-    sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+use std::fmt;
+use std::io;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
-use tokio::{
-    io::AsyncWriteExt,
-    net::TcpStream,
-    time::{Instant, sleep_until, timeout},
-};
-use tokio_rustls::{
-    TlsConnector,
-    client::TlsStream,
-    rustls::{
-        self, ClientConfig, RootCertStore,
-        crypto::ring,
-        pki_types::{CertificateDer, ServerName},
-    },
-};
+use tokio::io::AsyncWriteExt;
+use tokio::net::TcpStream;
+use tokio::time::{Instant, sleep_until, timeout};
+use tokio_rustls::TlsConnector;
+use tokio_rustls::client::TlsStream;
+use tokio_rustls::rustls::crypto::ring;
+use tokio_rustls::rustls::pki_types::{CertificateDer, InvalidDnsNameError, ServerName};
+use tokio_rustls::rustls::{self, ClientConfig, RootCertStore};
 
 const KEEPALIVE: Duration = Duration::from_secs(60);
 
@@ -41,7 +32,7 @@ pub enum ConnectError {
     #[error("Missing or invalid APS configuration field: {0}")]
     Configuration(&'static str),
     #[error("Invalid courier TLS hostname: {0}")]
-    Hostname(#[from] rustls::pki_types::InvalidDnsNameError),
+    Hostname(#[from] InvalidDnsNameError),
     #[error("TLS configuration failed: {0}")]
     Tls(#[from] rustls::Error),
     #[error("Courier connection failed: {0}")]
@@ -71,10 +62,7 @@ impl PushToken {
 
 impl fmt::Display for PushToken {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for byte in self.0 {
-            write!(f, "{byte:02x}")?;
-        }
-        Ok(())
+        self.0.iter().try_for_each(|byte| write!(f, "{byte:02x}"))
     }
 }
 
@@ -93,7 +81,7 @@ pub struct Notification {
 }
 
 /// The courier's response to an outgoing message, not a recipient delivery receipt.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SendStatus {
     Accepted,
     Rejected(u8),
@@ -131,7 +119,7 @@ pub struct PushConnection {
 impl PushConnection {
     /// Takes ownership of the identity without copying its private key.
     pub async fn connect(client: &Client, identity: PushIdentity) -> Result<Self, ConnectError> {
-        Self::open(client, identity, None).await
+        PushConnection::open(client, identity, None).await
     }
 
     /// Reuses a saved token and identity. Inspect `push_token` afterward in case
@@ -141,7 +129,7 @@ impl PushConnection {
         identity: PushIdentity,
         token: &PushToken,
     ) -> Result<Self, ConnectError> {
-        Self::open(client, identity, Some(token)).await
+        PushConnection::open(client, identity, Some(token)).await
     }
 
     async fn open(
@@ -153,7 +141,8 @@ impl PushConnection {
             timeout(TIMEOUT, handshake(client, &identity, previous))
                 .await
                 .map_err(|_| ConnectError::Timeout)??;
-        Ok(Self {
+
+        Ok(PushConnection {
             identity,
             token,
             stream,
@@ -189,12 +178,14 @@ impl PushConnection {
         )
         .await
         .map_err(|_| ConnectError::Timeout)??;
+
         Message::Filter {
             token: &token,
             topics: &self.topics,
         }
         .write(&mut stream)
         .await?;
+
         self.stream = stream;
         self.reader = reader;
         self.token = token;
@@ -207,16 +198,18 @@ impl PushConnection {
 
     /// Replaces the set of enabled notification topics.
     pub async fn set_topics(&mut self, topics: &[&str]) -> Result<(), CourierError> {
-        let hashes = topics
+        let hashes: Vec<[u8; 20]> = topics
             .iter()
-            .map(|s| Sha1::digest(s.as_bytes()).into())
-            .collect::<Vec<_>>();
+            .map(|topic| Sha1::digest(topic.as_bytes()).into())
+            .collect();
+
         Message::Filter {
             token: &self.token,
             topics: &hashes,
         }
         .write(&mut self.stream)
         .await?;
+
         self.topics = hashes;
         Ok(())
     }
@@ -228,28 +221,30 @@ impl PushConnection {
     /// A successful write does not imply courier acceptance or recipient delivery.
     /// Reconnect after I/O errors, timeouts, or cancellation during the write.
     pub async fn send(&mut self, id: u32, topic: &str, payload: &[u8]) -> Result<(), SendError> {
-        if let Some((id, _)) = self.pending_send {
-            return Err(SendError::PendingAcknowledgement(id));
+        // The other fields have fixed sizes and fit within the frame limit.
+        match (self.pending_send, payload.len()) {
+            (Some((pending_id, _)), _) => Err(SendError::PendingAcknowledgement(pending_id)),
+            (None, size) if size > usize::from(self.max_payload_size) => {
+                Err(SendError::PayloadTooLarge {
+                    size,
+                    maximum: self.max_payload_size,
+                })
+            }
+            (None, _) => {
+                // Set before the write so cancellation cannot permit a second send.
+                self.pending_send = Some((id, Instant::now() + TIMEOUT));
+
+                Message::Send {
+                    token: &self.token,
+                    topic: &Sha1::digest(topic.as_bytes()).into(),
+                    id,
+                    payload,
+                }
+                .write(&mut self.stream)
+                .await?;
+                Ok(())
+            }
         }
-        // Validate before marking the send in flight. The remaining fields
-        // have fixed sizes and fit within the frame limit.
-        if payload.len() > usize::from(self.max_payload_size) {
-            return Err(SendError::PayloadTooLarge {
-                size: payload.len(),
-                maximum: self.max_payload_size,
-            });
-        }
-        // Set before the write so cancellation cannot permit a second send.
-        self.pending_send = Some((id, Instant::now() + TIMEOUT));
-        Message::Send {
-            token: &self.token,
-            topic: &Sha1::digest(topic.as_bytes()).into(),
-            id,
-            payload,
-        }
-        .write(&mut self.stream)
-        .await?;
-        Ok(())
     }
 
     /// Receives the next notification or send acknowledgement, driving keepalive.
@@ -260,78 +255,15 @@ impl PushConnection {
     /// Reconnect after errors or cancellation during a keepalive write.
     pub async fn receive(&mut self) -> Result<Event, CourierError> {
         loop {
-            let mut deadline = self.pong_deadline.unwrap_or(self.next_ping);
-            if let Some((id, expires)) = self.pending_send {
-                // Check before reading so incoming traffic cannot starve the timeout.
-                if Instant::now() >= expires {
-                    return Err(CourierError::AcknowledgementTimeout(id));
-                }
-                deadline = deadline.min(expires);
-            }
-            let frame = tokio::select! {
-                frame = self.reader.read(&mut self.stream) => frame?,
-                _ = sleep_until(deadline) => {
-                    if let Some((id, expires)) = self.pending_send
-                        && Instant::now() >= expires {
-                        return Err(CourierError::AcknowledgementTimeout(id));
-                    }
-                    if self.pong_deadline.is_some() { return Err(CourierError::Timeout); }
-                    Message::Ping.write(&mut self.stream).await?;
-                    self.pong_deadline = Some(Instant::now() + TIMEOUT);
-                    continue;
-                }
-            };
+            let frame = self.next_frame().await?;
             match frame.command() {
                 Command::Notification => {
-                    let id = u32::from_be_bytes(
-                        frame
-                            .required(4)?
-                            .try_into()
-                            .map_err(|_| CourierError::InvalidField(4))?,
-                    );
-                    let token = frame.get(1).unwrap_or(self.token.as_bytes());
-                    if token != self.token.as_bytes() {
-                        return Err(CourierError::TokenMismatch);
-                    }
-                    let topic = frame
-                        .required(2)?
-                        .try_into()
-                        .map_err(|_| CourierError::InvalidField(2))?;
-                    return Ok(Event::Notification(Notification {
-                        id,
-                        topic,
-                        payload: frame.into_field(3)?,
-                    }));
+                    return self.notification(frame).map(Event::Notification);
                 }
                 Command::Ack => {
-                    let Some((id, _)) = self.pending_send else {
-                        continue;
-                    };
-                    let token = frame.get(1).unwrap_or(self.token.as_bytes());
-                    if token != self.token.as_bytes() {
-                        return Err(CourierError::TokenMismatch);
+                    if let Some(event) = self.acknowledgement(&frame)? {
+                        return Ok(event);
                     }
-                    if let Some(received_id) = frame.get(4) {
-                        let received_id = u32::from_be_bytes(
-                            received_id
-                                .try_into()
-                                .map_err(|_| CourierError::InvalidField(4))?,
-                        );
-                        if received_id != id {
-                            continue;
-                        }
-                    }
-                    let [status] = frame.required(8)? else {
-                        return Err(CourierError::InvalidField(8));
-                    };
-                    self.pending_send = None;
-                    return Ok(Event::Acknowledgement {
-                        id,
-                        status: match status {
-                            0 => SendStatus::Accepted,
-                            status => SendStatus::Rejected(*status),
-                        },
-                    });
                 }
                 Command::Ping => Message::Pong.write(&mut self.stream).await?,
                 Command::Pong => {
@@ -359,6 +291,94 @@ impl PushConnection {
             .await
             .map_err(|_| io::ErrorKind::TimedOut)?
     }
+
+    /// Reads the next frame, pinging the courier whenever it stays quiet for too long.
+    async fn next_frame(&mut self) -> Result<Frame, CourierError> {
+        loop {
+            // Check before reading so incoming traffic cannot starve the timeout.
+            self.check_pending_send()?;
+
+            let keepalive_deadline = self.pong_deadline.unwrap_or(self.next_ping);
+            let deadline = match self.pending_send {
+                Some((_, expires)) => keepalive_deadline.min(expires),
+                None => keepalive_deadline,
+            };
+
+            tokio::select! {
+                frame = self.reader.read(&mut self.stream) => return frame,
+                _ = sleep_until(deadline) => self.keep_alive().await?,
+            }
+        }
+    }
+
+    async fn keep_alive(&mut self) -> Result<(), CourierError> {
+        self.check_pending_send()?;
+
+        match self.pong_deadline {
+            Some(_) => Err(CourierError::Timeout),
+            None => {
+                Message::Ping.write(&mut self.stream).await?;
+                self.pong_deadline = Some(Instant::now() + TIMEOUT);
+                Ok(())
+            }
+        }
+    }
+
+    fn check_pending_send(&self) -> Result<(), CourierError> {
+        match self.pending_send {
+            Some((id, expires)) if Instant::now() >= expires => {
+                Err(CourierError::AcknowledgementTimeout(id))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// The courier may omit the token; otherwise, it has to be ours.
+    fn check_token(&self, frame: &Frame) -> Result<(), CourierError> {
+        match frame.get(1) {
+            Some(token) if token != self.token.as_bytes() => Err(CourierError::TokenMismatch),
+            _ => Ok(()),
+        }
+    }
+
+    fn notification(&self, frame: Frame) -> Result<Notification, CourierError> {
+        let id = u32::from_be_bytes(frame.required_array(4)?);
+        self.check_token(&frame)?;
+        let topic = frame.required_array(2)?;
+
+        Ok(Notification {
+            id,
+            topic,
+            payload: frame.into_field(3)?,
+        })
+    }
+
+    /// Matches an acknowledgement with the outstanding send. Others are ignored.
+    fn acknowledgement(&mut self, frame: &Frame) -> Result<Option<Event>, CourierError> {
+        match self.pending_send {
+            None => Ok(None),
+            Some((id, _)) => {
+                self.check_token(frame)?;
+
+                // The courier can omit the ID; a different one isn't for the pending send.
+                match frame.get_array(4)?.map(u32::from_be_bytes) {
+                    Some(received_id) if received_id != id => Ok(None),
+                    _ => {
+                        let [status] = frame.required_array(8)?;
+                        self.pending_send = None;
+
+                        Ok(Some(Event::Acknowledgement {
+                            id,
+                            status: match status {
+                                0 => SendStatus::Accepted,
+                                status => SendStatus::Rejected(status),
+                            },
+                        }))
+                    }
+                }
+            }
+        }
+    }
 }
 
 async fn handshake(
@@ -366,55 +386,10 @@ async fn handshake(
     identity: &PushIdentity,
     previous: Option<&PushToken>,
 ) -> Result<(TlsStream<TcpStream>, FrameReader, PushToken, u16), ConnectError> {
-    let body = client
-        .get("https://init.push.apple.com/bag")
-        .send()
-        .await?
-        .error_for_status()?
-        .bytes()
-        .await?;
-    let mut bag: Dictionary = plist::from_bytes(&body)?;
-    if let Some(Value::Data(data)) = bag.get("bag") {
-        bag = plist::from_bytes(data)?;
-    }
-    let host = bag
-        .get("APNSCourierHostname")
-        .and_then(Value::as_string)
-        .ok_or(ConnectError::Configuration("APNSCourierHostname"))?;
-    let verified = bag
-        .get("APNSVerifiedCourierHostname")
-        .and_then(Value::as_string)
-        .unwrap_or(host);
-    let count = bag
-        .get("APNSCourierHostcount")
-        .and_then(Value::as_unsigned_integer)
-        .filter(|count| (1..=1000).contains(count))
-        .ok_or(ConnectError::Configuration("APNSCourierHostcount"))?;
-    let target = format!("{}-{host}", 1 + u64::from(OsRng.next_u32()) % count);
-    let server_name = ServerName::try_from(verified.to_owned())?;
-    let mut roots = RootCertStore::empty();
-    roots.add(CertificateDer::from_slice(crate::APPLE_ROOT_CA))?;
-    let mut config = ClientConfig::builder_with_provider(Arc::new(ring::default_provider()))
-        .with_safe_default_protocol_versions()?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    // Select the signed Connect handshake without enabling packed APS frames.
-    config.alpn_protocols = vec![b"apns-security-v3".to_vec()];
-    let socket = TcpStream::connect((target.as_str(), 5223)).await?;
-    let mut stream = TlsConnector::from(Arc::new(config))
-        .connect(server_name, socket)
-        .await?;
+    let (host, server_name) = courier_address(client).await?;
+    let mut stream = connect_tls(&host, server_name).await?;
 
-    let millis = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64;
-    // APS nonce: discriminator 0, big-endian Unix milliseconds, 8 random bytes.
-    let mut nonce = [0; 17];
-    nonce[1..9].copy_from_slice(&millis.to_be_bytes());
-    OsRng.fill_bytes(&mut nonce[9..]);
-    let raw_signature = sign_sha1(identity.private_key(), &nonce)?;
-    let mut signature = Vec::with_capacity(2 + raw_signature.len());
-    // Apple's nonce signer prefixes its RSA/SHA-1 signature with these bytes.
-    signature.extend_from_slice(&[1, 1]);
-    signature.extend_from_slice(&raw_signature);
+    let (nonce, signature) = sign_nonce(identity)?;
     Message::Connect {
         previous,
         certificate: identity.certificate(),
@@ -423,33 +398,98 @@ async fn handshake(
     }
     .write(&mut stream)
     .await?;
+
     let mut reader = FrameReader::default();
     let reply = reader.read(&mut stream).await?;
-    if reply.command() != Command::Connected {
-        return Err(CourierError::UnexpectedCommand(reply.command().code()).into());
-    }
-    let [status] = reply.required(1)? else {
-        return Err(CourierError::InvalidField(1).into());
-    };
-    if *status != 0 {
-        return Err(ConnectError::Rejected(*status));
-    }
-    let token = match reply.get(3) {
-        Some(bytes) => PushToken(
-            bytes
-                .try_into()
-                .map_err(|_| CourierError::InvalidField(3))?,
-        ),
-        None => previous.cloned().ok_or(CourierError::MissingField(3))?,
-    };
-    let max_payload_size = match reply.get(4) {
-        Some(bytes) => u16::from_be_bytes(
-            bytes
-                .try_into()
-                .map_err(|_| CourierError::InvalidField(4))?,
-        ),
-        None => u16::MAX,
-    };
+    match reply.command() {
+        Command::Connected => Ok(()),
+        command => Err(CourierError::UnexpectedCommand(command.code())),
+    }?;
+
+    match reply.required_array(1)? {
+        [0] => Ok(()),
+        [status] => Err(ConnectError::Rejected(status)),
+    }?;
+
+    // The courier only sends the token when it issues a new one.
+    let token = reply
+        .get_array(3)?
+        .map(PushToken)
+        .or_else(|| previous.cloned())
+        .ok_or(CourierError::MissingField(3))?;
+    let max_payload_size = reply
+        .get_array(4)?
+        .map(u16::from_be_bytes)
+        .unwrap_or(u16::MAX);
+
     Message::SetActive.write(&mut stream).await?;
     Ok((stream, reader, token, max_payload_size))
+}
+
+/// Picks one of the couriers advertised by Apple's push configuration bag.
+async fn courier_address(client: &Client) -> Result<(String, ServerName<'static>), ConnectError> {
+    let body = client
+        .get("https://init.push.apple.com/bag")
+        .send()
+        .await?
+        .error_for_status()?
+        .bytes()
+        .await?;
+
+    let mut bag: Dictionary = plist::from_bytes(&body)?;
+    if let Some(Value::Data(data)) = bag.get("bag") {
+        bag = plist::from_bytes(data)?;
+    }
+
+    let host = bag
+        .get("APNSCourierHostname")
+        .and_then(Value::as_string)
+        .ok_or(ConnectError::Configuration("APNSCourierHostname"))?;
+    let verified_host = bag
+        .get("APNSVerifiedCourierHostname")
+        .and_then(Value::as_string)
+        .unwrap_or(host);
+    let count = bag
+        .get("APNSCourierHostcount")
+        .and_then(Value::as_unsigned_integer)
+        .filter(|count| (1..=1000).contains(count))
+        .ok_or(ConnectError::Configuration("APNSCourierHostcount"))?;
+
+    // Couriers are numbered from 1.
+    let host = format!("{}-{host}", 1 + u64::from(OsRng.next_u32()) % count);
+    let server_name = ServerName::try_from(verified_host.to_string())?;
+    Ok((host, server_name))
+}
+
+async fn connect_tls(
+    host: &str,
+    server_name: ServerName<'static>,
+) -> Result<TlsStream<TcpStream>, ConnectError> {
+    let mut roots = RootCertStore::empty();
+    roots.add(CertificateDer::from_slice(APPLE_ROOT_CA))?;
+
+    let mut config = ClientConfig::builder_with_provider(Arc::new(ring::default_provider()))
+        .with_safe_default_protocol_versions()?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    // Select the signed Connect handshake without enabling packed APS frames.
+    config.alpn_protocols = vec![b"apns-security-v3".to_vec()];
+
+    let socket = TcpStream::connect((host, 5223)).await?;
+    Ok(TlsConnector::from(Arc::new(config))
+        .connect(server_name, socket)
+        .await?)
+}
+
+/// APS nonce: discriminator 0, big-endian Unix milliseconds, then 8 random bytes.
+fn sign_nonce(identity: &PushIdentity) -> Result<([u8; 17], Vec<u8>), ConnectError> {
+    let millis = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64;
+    let mut nonce = [0; 17];
+    nonce[1..9].copy_from_slice(&millis.to_be_bytes());
+    OsRng.fill_bytes(&mut nonce[9..]);
+
+    // Apple's nonce signer prefixes its RSA/SHA-1 signature with these bytes.
+    let raw_signature = sign_sha1(identity.private_key(), &nonce)?;
+    let signature = [&[1u8, 1][..], &raw_signature[..]].concat();
+    Ok((nonce, signature))
 }

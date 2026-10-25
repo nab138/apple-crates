@@ -4,17 +4,17 @@ use adi::proxy::{ADIProxy, ADIResult};
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
 use chrono::{Local, SecondsFormat};
-use plist::Dictionary;
+use plist::{Dictionary, Value};
 use reqwest::header::{HeaderMap, InvalidHeaderValue};
 use reqwest::{Certificate, Client, Method, RequestBuilder};
-use std::error::Error;
-use std::fmt::{Display, Formatter};
+use thiserror::Error;
 
 const SIMULATED_AUTHENTICATION_FRAMEWORK_INFORMATION: BundleInformation =
     AUTH_KIT_BUNDLE_INFORMATION;
 
 /// Error returned by Apple servers' endpoints
-#[derive(Debug)]
+#[derive(Debug, Error)]
+#[error("{message} ({code})")]
 pub struct AppleError {
     // description: String,
     pub code: i64,
@@ -22,56 +22,31 @@ pub struct AppleError {
     pub message: String,
 }
 
-impl Display for AppleError {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
-        write!(f, "{} ({})", self.message, self.code)
-    }
-}
-
-impl Error for AppleError {}
-
 pub type URLBag = Dictionary;
 
-#[derive(Debug)]
+#[derive(Debug, Error)]
 pub enum URLBagError {
+    #[error("The provided URL bag is invalid")]
     InvalidUrlBag,
+    #[error("Unable to parse the provided URL bag")]
     Parsing,
 }
-
-impl Display for URLBagError {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
-        match self {
-            URLBagError::InvalidUrlBag => {
-                write!(f, "The provided URL bag is invalid")
-            }
-            URLBagError::Parsing => {
-                write!(f, "Unable to parse the provided URL bag")
-            }
-        }
-    }
-}
-
-impl Error for URLBagError {}
 
 /// Parse the Status field of an Apple server Response.
 /// Returns the AppleError if there is one reported.
 pub fn parse_status(status_dict: &Dictionary) -> Result<(), AppleError> {
-    match (
-        status_dict["ec"].as_signed_integer(),
-        // status_dict["ed"].as_string(),
-        status_dict["em"].as_string(),
-    ) {
-        (Some(ec), Some(em)) if ec != 0 => {
-            Err(AppleError {
-                // description: ed.to_string(),
-                code: ec,
-                subcode: status_dict
-                    .get("sec")
-                    .and_then(plist::Value::as_signed_integer),
-                message: em.to_string(),
-            })
-        }
-        _ => Ok(()),
+    // Some responses have no status code at all, and errors don't always come with a message.
+    match status_dict.get("ec").and_then(Value::as_signed_integer) {
+        None | Some(0) => Ok(()),
+        Some(code) => Err(AppleError {
+            code,
+            subcode: status_dict.get("sec").and_then(Value::as_signed_integer),
+            message: status_dict
+                .get("em")
+                .and_then(Value::as_string)
+                .unwrap_or("Unknown error")
+                .to_string(),
+        }),
     }
 }
 
@@ -89,22 +64,17 @@ pub struct HTTPSession<'lt> {
     pub url_bag: URLBag,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Error)]
 pub enum HTTPSessionCreationError {
-    InvalidHeader(InvalidHeaderValue),
-    Reqwest(reqwest::Error),
+    #[error("Cannot build the client identification headers: {0}")]
+    InvalidHeader(#[from] InvalidHeaderValue),
+    #[error("Network error: {0}")]
+    Reqwest(#[from] reqwest::Error),
+    #[error("Cannot parse the URL bag: {0}")]
     InvalidURLBagResponsePlist(URLBagError),
+    #[error("Invalid URL bag response")]
     InvalidURLBagResponseStructure,
 }
-
-impl Display for HTTPSessionCreationError {
-    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
-        // TODO write better errors maybe?
-        write!(f, "{self:?}")
-    }
-}
-
-impl Error for HTTPSessionCreationError {}
 
 impl<'lt> BasicHTTPSession<'lt> {
     pub fn new(
@@ -126,8 +96,7 @@ impl<'lt> BasicHTTPSession<'lt> {
                     "{}/{}",
                     client_bundle_info.bundle_name, client_bundle_info.bundle_version
                 )
-                .parse()
-                .map_err(HTTPSessionCreationError::InvalidHeader)?,
+                .parse()?,
             );
             headers.insert(
                 "X-MMe-Client-Info",
@@ -136,22 +105,12 @@ impl<'lt> BasicHTTPSession<'lt> {
                         &SIMULATED_AUTHENTICATION_FRAMEWORK_INFORMATION,
                         &client_bundle_info,
                     )
-                    .parse()
-                    .map_err(HTTPSessionCreationError::InvalidHeader)?,
+                    .parse()?,
             );
-            headers.insert(
-                "X-Mme-Device-Id",
-                device
-                    .device_uuid
-                    .parse()
-                    .map_err(HTTPSessionCreationError::InvalidHeader)?,
-            );
+            headers.insert("X-Mme-Device-Id", device.device_uuid.parse()?);
             headers.insert(
                 "X-Apple-Client-App-Name",
-                client_bundle_info
-                    .bundle_name
-                    .parse()
-                    .map_err(HTTPSessionCreationError::InvalidHeader)?,
+                client_bundle_info.bundle_name.parse()?,
             );
 
             headers
@@ -161,8 +120,7 @@ impl<'lt> BasicHTTPSession<'lt> {
             .redirect(reqwest::redirect::Policy::none())
             .default_headers(headers)
             .connection_verbose(false)
-            .build()
-            .map_err(HTTPSessionCreationError::Reqwest)?;
+            .build()?;
 
         Ok(BasicHTTPSession {
             client,
@@ -292,5 +250,28 @@ impl<'lt, 'adi> AnisetteHTTPSession<'lt, 'adi> {
 
     pub fn url_switch(&mut self, url_bag: URLBag) {
         self.http_session.url_switch(url_bag)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use plist_macros::dict;
+
+    #[test]
+    fn status_codes_report_apple_errors() {
+        assert!(parse_status(&Dictionary::new()).is_ok());
+        assert!(parse_status(&dict! { "ec": 0, "em": "" }).is_ok());
+
+        let error =
+            parse_status(&dict! { "ec": -22406, "em": "Wrong password", "sec": 2 }).unwrap_err();
+        assert_eq!(
+            (error.code, error.subcode, error.message.as_str()),
+            (-22406, Some(2), "Wrong password")
+        );
+
+        // Errors without a message are still errors.
+        let error = parse_status(&dict! { "ec": -1 }).unwrap_err();
+        assert_eq!(error.message, "Unknown error");
     }
 }
