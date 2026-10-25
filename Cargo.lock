@@ -156,6 +156,7 @@ dependencies = [
  "cipher 0.5.2",
  "cpubits",
  "cpufeatures 0.3.0",
+ "zeroize",
 ]
 
 [[package]]
@@ -918,6 +919,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d2f6c7dbe95a6ed67ad9f18e57daf93a2f034c524b99fd2b76d18fdfeb6660aa"
 dependencies = [
  "hybrid-array",
+ "zeroize",
 ]
 
 [[package]]
@@ -1187,6 +1189,7 @@ dependencies = [
  "block-buffer 0.12.1",
  "crypto-common 0.2.2",
  "inout 0.2.2",
+ "zeroize",
 ]
 
 [[package]]
@@ -2219,6 +2222,13 @@ dependencies = [
 [[package]]
 name = "fairplay"
 version = "0.1.0"
+dependencies = [
+ "aes 0.9.1",
+ "cbc 0.2.1",
+ "md-5",
+ "thiserror 2.0.18",
+ "zeroize",
+]
 
 [[package]]
 name = "fastrand"
@@ -3423,6 +3433,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "818356c5132c1fede50f837ca96afbe78ff42413047f4abb886217845e1b6c8c"
 dependencies = [
  "typenum",
+ "zeroize",
 ]
 
 [[package]]
@@ -5625,15 +5636,6 @@ checksum = "645dbe486e346d9b5de3ef16ede18c26e6c70ad97418f4874b8b1889d6e761ea"
 dependencies = [
  "ar_archive_writer",
  "cc",
-]
-
-[[package]]
-name = "purple-builder"
-version = "0.1.0"
-dependencies = [
- "adi",
- "elf-loader",
- "env_logger",
 ]
 
 [[package]]

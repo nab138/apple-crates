@@ -7,26 +7,7 @@ use reqwest::{Method, RequestBuilder};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-/// GrandSlam's password-equivalent token. Only used to establish iCloud credentials.
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct PasswordEquivalentToken(String);
-
-impl From<String> for PasswordEquivalentToken {
-    fn from(value: String) -> Self {
-        PasswordEquivalentToken(value)
-    }
-}
-
-impl AsRef<str> for PasswordEquivalentToken {
-    fn as_ref(&self) -> &str {
-        &self.0
-    }
-}
-
-impl AppToken for PasswordEquivalentToken {
-    const APP_TOKEN_IDENTIFIER: &'static str = "com.apple.gs.idms.pet";
-}
+pub use grandslam::tokens::PasswordEquivalentToken;
 
 /// Numeric account ID returned by iCloud, distinct from GrandSlam's alternate ID.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

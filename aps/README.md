@@ -44,8 +44,8 @@ Connecting moves the identity into the connection; reconnecting reuses it
 without cloning the private key.
 
 The signer is synchronous, like a local cryptographic provider. Applications
-using a slow signer should schedule activation accordingly. The built-in Windows
-signer uses embedded constants and Rust cryptography.
+using a slow signer should schedule activation accordingly. The built-in Mac
+signer uses embedded constants and Rust cryptography on all supported platforms.
 
 ## Connection lifetime and persistence
 
@@ -101,15 +101,29 @@ part of this crate.
 The HTTPS client also needs this root for `init.push.apple.com`, as shown above.
 It is not included in every operating system's default trust store.
 
-## Standalone Windows signing identity
+## Standalone activation signer
 
-`WindowsActivationSigner::new()` selects one of ten embedded activation signing
-identities recovered from iCloud 15.10.39.0 x64. Their RSA primes and matching
-certificates live in a private constants module, with the shared CA chain stored
-once. No DLL or extraction step is needed. Signing errors use `rsa::Error`.
+`MacOsActivationSigner::new()` selects one of ten software signing identities
+recovered from macOS `apsd`. It requires no Apple library, emulation or hardware
+operation. Supply an `ActivationDevice` with `device_class: "MacOS"` and the
+profile to activate. The library uses Apple's macOS deviceservices endpoint.
+The device profile remains the caller's responsibility; the signer does not
+read or invent model, serial or host identifiers.
+
+```rust,ignore
+let signer = aps::MacOsActivationSigner::new();
+let identity = aps::activate(&client, &device, &signer).await?;
+```
+
+The example uses a synthetic Mac profile by default. Use `--device DEVICE.plist`
+to supply your own profile for fresh activation. The plist
+requires string fields `ProductType`, `ProductVersion`, `BuildVersion`,
+`SerialNumber`, and `UniqueDeviceID`. `UniqueDeviceID` corresponds to the native
+host UUID (`gethostuuid`), normally formatted as an uppercase UUID. Restoring
+an existing state file needs no profile or signing operation.
 
 ```sh
-cargo run -p aps --example push_token -- /path/to/push-state.plist
+cargo run -p aps --example push_token -- /path/to/push-state.plist --check-connection
 ```
 
 Add `--check-connection` to drive receive/keepalive for 95 seconds, reconnect,
@@ -127,11 +141,11 @@ Windows client and rustpush's public protocol implementation. This crate does
 not depend on rustpush or its account APIs.
 
 Outgoing messages and acknowledgement handling were also checked against
-macOS 27's `apsd`; see [the comparison notes](../research/aps/docs/macos-protocol.md).
+macOS 27's `apsd`.
 
-See [the signing format notes](../research/aps/docs/windows-signing.md) for the decoded wrapping
-format and its provenance.
-
-All ten embedded identities passed independent RSA signature verification.
-The standalone Rust signer also completed live activation and obtained a
-32-byte push token; restoring that state reused the same token without a DLL.
+The Mac signer matches thirteen native signatures covering all ten Mac
+identities. Tests also check all ten key/certificate pairs.
+On October 25, 2026, the Mac signer completed live activation and obtained a
+32-byte push token on macOS and on the Ubuntu ARM64 VM. The Linux activation
+used a synthetic serial and generated UUID. Keepalive, reconnect and a separate
+process restart preserved the token on both platforms.

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["airdrop", "adi", "adid-proxy", "sharing", "android-coreadi", "aps", "grandslam", "apple-codesign-quick", "elf-loader", "fairplay", "icloud", "itunes", "library-coreadi", "macos-catalog", "plist-macros", "purple-builder", "super-sideloader", "xcode"]
+members = ["airdrop", "adi", "adid-proxy", "sharing", "android-coreadi", "aps", "grandslam", "apple-codesign-quick", "elf-loader", "fairplay", "icloud", "itunes", "library-coreadi", "macos-catalog", "plist-macros", "super-sideloader", "xcode"]
 
 [workspace.dependencies]
 adi = { path = "adi" }

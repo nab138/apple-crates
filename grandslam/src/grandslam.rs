@@ -4,6 +4,7 @@ mod app;
 mod heartbeat;
 mod identity;
 mod secondary_actions;
+pub mod tokens;
 mod url_switch;
 
 use crate::bundle_information::BundleInformation;

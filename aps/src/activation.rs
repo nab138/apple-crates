@@ -159,7 +159,7 @@ pub async fn activate<S: ActivationSigner>(
     plist::to_writer_xml(&mut activation_request_xml, &activation_request)?;
 
     let response = client
-        .post("https://albert.apple.com/WebObjects/ALUnbrick.woa/wa/deviceActivation")
+        .post("https://albert.apple.com/deviceservices/deviceActivation")
         .query(&[("device", device.device_class)])
         .form(&[(
             "activation-info",
