@@ -5,18 +5,18 @@
 
 mod activation;
 mod connection;
+mod macos_signer;
 mod protocol;
-mod windows_signer;
 
 pub use activation::{
     ActivationDevice, ActivationError, ActivationSignature, ActivationSigner, IdentityError,
-    PushIdentity, activate,
+    PushIdentity, activate, build_activation_request,
 };
 pub use connection::{
     ConnectError, Event, Notification, PushConnection, PushToken, SendError, SendStatus,
 };
+pub use macos_signer::MacOsActivationSigner;
 pub use protocol::CourierError;
-pub use windows_signer::WindowsActivationSigner;
 
 /// DER-encoded Apple root needed by the push configuration HTTPS endpoint.
 /// Add it to the HTTP client's trust store before connecting.

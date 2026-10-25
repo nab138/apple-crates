@@ -155,6 +155,7 @@ dependencies = [
  "cipher 0.5.2",
  "cpubits",
  "cpufeatures 0.3.0",
+ "zeroize",
 ]
 
 [[package]]
@@ -882,6 +883,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d2f6c7dbe95a6ed67ad9f18e57daf93a2f034c524b99fd2b76d18fdfeb6660aa"
 dependencies = [
  "hybrid-array",
+ "zeroize",
 ]
 
 [[package]]
@@ -1151,6 +1153,7 @@ dependencies = [
  "block-buffer 0.12.1",
  "crypto-common 0.2.2",
  "inout 0.2.2",
+ "zeroize",
 ]
 
 [[package]]
@@ -2182,6 +2185,13 @@ dependencies = [
 [[package]]
 name = "fairplay"
 version = "0.1.0"
+dependencies = [
+ "aes 0.9.1",
+ "cbc 0.2.1",
+ "md-5",
+ "thiserror 2.0.18",
+ "zeroize",
+]
 
 [[package]]
 name = "fastrand"
@@ -3387,6 +3397,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "818356c5132c1fede50f837ca96afbe78ff42413047f4abb886217845e1b6c8c"
 dependencies = [
  "typenum",
+ "zeroize",
 ]
 
 [[package]]
@@ -5574,15 +5585,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "purple-builder"
-version = "0.1.0"
-dependencies = [
- "adi",
- "elf-loader",
- "env_logger",
-]
-
-[[package]]
 name = "pxfm"
 version = "0.1.30"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6124,27 +6126,6 @@ dependencies = [
  "spki",
  "subtle",
  "zeroize",
-]
-
-[[package]]
-name = "rust-adi"
-version = "0.1.0"
-dependencies = [
- "adi",
- "aes 0.9.1",
- "base64",
- "cbc 0.2.1",
- "getrandom 0.4.3",
- "grandslam",
- "hex",
- "md-5",
- "plist",
- "reqwest",
- "serde_json",
- "sha1 0.11.0",
- "sha2 0.10.9",
- "tempfile",
- "tokio",
 ]
 
 [[package]]
@@ -7149,6 +7130,7 @@ dependencies = [
  "crc32fast",
  "der",
  "directories",
+ "dlopen2",
  "env_logger",
  "flate2",
  "futures",
@@ -7163,12 +7145,12 @@ dependencies = [
  "libc",
  "library-coreadi",
  "log",
+ "ouroboros",
  "pem-rfc7468",
  "plist",
  "rand 0.10.2",
  "reqwest",
  "rsa",
- "rust-adi",
  "serde",
  "sha1 0.11.0",
  "sha2 0.10.9",

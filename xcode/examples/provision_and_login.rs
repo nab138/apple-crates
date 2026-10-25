@@ -1,10 +1,10 @@
 use adi::proxy::ADIProxy;
-use grandslam::bundle_information::APPLE_TV_BUNDLE_INFORMATION;
+use grandslam::bundle_information::AKD_BUNDLE_INFORMATION;
 use grandslam::device::Device;
 use grandslam::http_session::AnisetteHTTPSession;
 use grandslam::{AccountHTTPSession, AuthOutcome};
 use std::env;
-use xcode::{ViewDeveloperAction, XCODE_BUNDLE_INFORMATION, XcodeSession};
+use xcode::{ViewDeveloperAction, XcodeSession};
 
 fn build_device() -> Device {
     // Fake mac
@@ -51,7 +51,7 @@ async fn grandslam_test(
     // println!("{:#02X?}", proxy.get_all_provisioned_accounts());
 
     let http_session = AnisetteHTTPSession::new(
-        grandslam::http_session(device, XCODE_BUNDLE_INFORMATION).await?,
+        grandslam::http_session(device, AKD_BUNDLE_INFORMATION).await?,
         proxy,
     );
 

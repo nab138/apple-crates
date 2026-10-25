@@ -2,5 +2,11 @@
 name = "fairplay"
 version = "0.1.0"
 edition = "2024"
+description = "FairPlay page-key derivation and in-place encrypted region decryption"
 
 [dependencies]
+aes = { version = "0.9.1", features = ["zeroize"] }
+cbc = { version = "0.2", features = ["zeroize"] }
+md-5 = "0.10.6"
+thiserror = "2"
+zeroize = "1"

@@ -52,7 +52,7 @@ pub enum ActivationError<E> {
 }
 
 /// Fields placed in Apple's activation-info plist, excluding the generated CSR
-/// and activation nonce. `device_class` also selects the activation endpoint.
+/// and activation nonce. `device_class` is also sent as the activation endpoint's device query parameter.
 pub struct ActivationDevice<'a> {
     pub device_class: &'a str,
     pub product_type: &'a str,
@@ -121,13 +121,14 @@ pub(crate) fn sign_sha1(key: &RsaPrivateKey, data: &[u8]) -> Result<Vec<u8>, rsa
     key.sign_with_rng(&mut OsRng, Pkcs1v15Sign::new_unprefixed(), &digest_info)
 }
 
-/// Generates a device key and CSR, then requests an activation certificate.
-/// Use a plain HTTP client; account authentication headers are not needed here.
-pub async fn activate<S: ActivationSigner>(
-    client: &Client,
+/// Builds the signed `activation-info` request body and the matching device key.
+/// `activate` posts this body; exposing it lets a caller replay the identical
+/// bytes through another HTTP stack for comparison. Each call generates a fresh
+/// device key and activation randomness.
+pub fn build_activation_request<S: ActivationSigner>(
     device: &ActivationDevice<'_>,
     signer: &S,
-) -> Result<PushIdentity, ActivationError<S::Error>> {
+) -> Result<(Vec<u8>, RsaPrivateKey), ActivationError<S::Error>> {
     let private_key = RsaPrivateKey::new(&mut OsRng, 1024)?;
     let info = CertReqInfo {
         version: Default::default(),
@@ -176,8 +177,19 @@ pub async fn activate<S: ActivationSigner>(
     ]);
     let mut body = Vec::new();
     plist::to_writer_xml(&mut body, &envelope)?;
+    Ok((body, private_key))
+}
+
+/// Generates a device key and CSR, then requests an activation certificate.
+/// Use a plain HTTP client; account authentication headers are not needed here.
+pub async fn activate<S: ActivationSigner>(
+    client: &Client,
+    device: &ActivationDevice<'_>,
+    signer: &S,
+) -> Result<PushIdentity, ActivationError<S::Error>> {
+    let (body, private_key) = build_activation_request(device, signer)?;
     let response = client
-        .post("https://albert.apple.com/WebObjects/ALUnbrick.woa/wa/deviceActivation")
+        .post("https://albert.apple.com/deviceservices/deviceActivation")
         .query(&[("device", device.device_class)])
         .form(&[("activation-info", String::from_utf8_lossy(&body).as_ref())])
         .send()
@@ -185,7 +197,7 @@ pub async fn activate<S: ActivationSigner>(
         .error_for_status()?
         .bytes()
         .await?;
-    // The Windows endpoint wraps the response plist in an HTML Protocol element.
+    // Activation responses may wrap the plist in an HTML Protocol element.
     let text = String::from_utf8_lossy(&response);
     let payload = match text.split_once("<Protocol>") {
         Some((_, rest)) => rest

@@ -1,5 +1,5 @@
-//! cargo run -p aps --example push_token -- STATE.plist [--check-connection]
-use aps::{ActivationDevice, PushConnection, PushIdentity, PushToken, WindowsActivationSigner};
+//! cargo run -p aps --example push_token -- STATE.plist [--device DEVICE.plist] [--check-connection]
+use aps::{ActivationDevice, MacOsActivationSigner, PushConnection, PushIdentity, PushToken};
 use plist::Data;
 use rsa::{
     RsaPrivateKey,
@@ -11,7 +11,7 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 enum ExampleError {
-    #[error("usage: push_token STATE.plist [--check-connection]")]
+    #[error("usage: push_token STATE.plist [--device DEVICE.plist] [--check-connection]")]
     Usage,
     #[error(transparent)]
     Io(#[from] io::Error),
@@ -38,13 +38,32 @@ struct SavedState {
     token: PushToken,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct DeviceProfile {
+    product_type: String,
+    product_version: String,
+    build_version: String,
+    serial_number: String,
+    #[serde(rename = "UniqueDeviceID")]
+    unique_device_id: String,
+}
+
 #[tokio::main]
 async fn main() -> Result<(), ExampleError> {
-    let args: Vec<_> = std::env::args_os().skip(1).collect();
-    if args.is_empty() || args.len() > 2 || (args.len() == 2 && args[1] != "--check-connection") {
-        return Err(ExampleError::Usage);
+    let mut args = std::env::args_os().skip(1);
+    let state_path = PathBuf::from(args.next().ok_or(ExampleError::Usage)?);
+    let mut device_profile = None;
+    let mut check_connection = false;
+    while let Some(argument) = args.next() {
+        if argument == "--device" && device_profile.is_none() {
+            device_profile = Some(PathBuf::from(args.next().ok_or(ExampleError::Usage)?));
+        } else if argument == "--check-connection" && !check_connection {
+            check_connection = true;
+        } else {
+            return Err(ExampleError::Usage);
+        }
     }
-    let state_path = PathBuf::from(&args[0]);
     let client = reqwest::Client::builder()
         .tls_certs_merge([reqwest::Certificate::from_der(aps::APPLE_ROOT_CA)?])
         .timeout(Duration::from_secs(30))
@@ -64,18 +83,26 @@ async fn main() -> Result<(), ExampleError> {
             connection
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            let udid = uuid::Uuid::new_v4().to_string().to_uppercase();
-            // Values observed in Apple's Windows activation client.
-            let device = ActivationDevice {
-                device_class: "Windows",
-                product_type: "windows1,1",
-                product_version: "10.6.4",
-                build_version: "10.6.4",
-                serial_number: "WindowSerial",
-                unique_device_id: &udid,
+            let profile = match device_profile {
+                Some(path) => plist::from_bytes::<DeviceProfile>(&fs::read(path)?)?,
+                None => DeviceProfile {
+                    // Synthetic profile verified against Apple's activation service.
+                    product_type: "MacBookPro18,3".into(),
+                    product_version: "27.0.1".into(),
+                    build_version: "26A434".into(),
+                    serial_number: "C02SYNTHETIC".into(),
+                    unique_device_id: uuid::Uuid::new_v4().to_string().to_uppercase(),
+                },
             };
-            let signer = WindowsActivationSigner::new();
-            let identity = aps::activate(&client, &device, &signer).await?;
+            let device = ActivationDevice {
+                device_class: "MacOS",
+                product_type: &profile.product_type,
+                product_version: &profile.product_version,
+                build_version: &profile.build_version,
+                serial_number: &profile.serial_number,
+                unique_device_id: &profile.unique_device_id,
+            };
+            let identity = aps::activate(&client, &device, &MacOsActivationSigner::new()).await?;
             println!(
                 "Activated; device certificate is {} bytes",
                 identity.certificate().len()
@@ -113,7 +140,7 @@ async fn main() -> Result<(), ExampleError> {
         "Courier payload limit: {} bytes",
         connection.max_payload_size()
     );
-    if args.len() == 2 {
+    if check_connection {
         // Drive the first keepalive (60s) and its response deadline (30s).
         // Do not print received payloads or credential values.
         let until = tokio::time::Instant::now() + Duration::from_secs(95);
