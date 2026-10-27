@@ -1,5 +1,7 @@
 # apple crate collection
 
+![GitHub Sponsor](https://img.shields.io/github/sponsors/Dadoum?label=Sponsor&logo=GitHub)
+
 At some point I started a sideloader rewrite in Rust in
 parallel of my D rewrite.
 
@@ -20,7 +22,9 @@ The number of crates here skyrocketed in consequence. Here is a breakdown of eve
 But just before, don't hesitate to reach me out if you have any questions, in the discussion tab here or on Discord!
 I do my best to be reactive and useful.
 
-Also, if you enjoy my work, please consider giving me a small tip <3
+Also, if you enjoy my work, please consider giving me a small tip in GitHub sponsors <3
+
+(and for other payment methods see in DM)
 
 ## Apple server interaction
 
