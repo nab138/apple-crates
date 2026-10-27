@@ -1,4 +1,4 @@
-use super::account::{AccountHTTPSession, ResponseTokenError, header_token};
+use super::account::{AccountHTTPSession, ResponseTokenError, header_token, pe_header_token};
 use adi::proxy::ADIResult;
 use plist::Dictionary;
 use plist_macros::dict;
@@ -43,9 +43,21 @@ pub trait AppToken: From<String> + AsRef<str> {
 pub struct TokenBag(pub(super) Dictionary);
 
 impl TokenBag {
-    /// Extract app and heartbeat tokens. Missing headers produce an empty bag.
+    /// Extract app, heartbeat and password-equivalent tokens. Missing headers produce
+    /// an empty bag.
     pub fn from_response_headers(headers: &HeaderMap) -> Result<Self, ResponseTokenError> {
         let mut tokens = Dictionary::new();
+        for value in headers.get_all("x-apple-pe-token") {
+            let (service, token) = pe_header_token(value, "x-apple-pe-token")?;
+            let value = dict! {
+                "token": token.token,
+                "duration": token.duration,
+                "expiry": token.expiry_epoch_millis,
+            };
+            if tokens.insert(service, value.into()).is_some() {
+                return Err(ResponseTokenError::DuplicateService);
+            }
+        }
         for name in ["x-apple-gs-token", "x-apple-hb-token"] {
             for value in headers.get_all(name) {
                 let (service, token) = header_token(value, name)?;

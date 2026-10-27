@@ -5,6 +5,7 @@ use plist::{Dictionary, Value};
 use plist_macros::dict;
 use reqwest::{Method, RequestBuilder};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use thiserror::Error;
 
 pub use grandslam::tokens::PasswordEquivalentToken;
@@ -66,7 +67,13 @@ pub struct AccountSettings(Dictionary);
 
 impl AccountSettings {
     pub fn ds_id(&self) -> Option<DSID> {
-        match self.account_info()?.get("dsPrsID")? {
+        // The setup-assistant login carries it beside the delegates, not in
+        // the account info; `parse_login_response` keeps it as `dsid`.
+        let found = match self.account_info().and_then(|info| info.get("dsPrsID")) {
+            Some(found) => found,
+            None => self.0.get("dsid")?,
+        };
+        match found {
             Value::String(ds_id)
                 if !ds_id.is_empty() && ds_id.bytes().all(|byte| byte.is_ascii_digit()) =>
             {
@@ -75,6 +82,32 @@ impl AccountSettings {
             Value::Integer(ds_id) => Some(DSID(ds_id.as_unsigned()?.to_string())),
             _ => None,
         }
+    }
+
+    /// The keys and value types, never the values: what to log when an
+    /// expected entry is missing (the values include tokens).
+    pub fn shape(&self) -> String {
+        fn walk(d: &Dictionary, depth: usize, out: &mut String) {
+            for (k, v) in d {
+                out.push_str(&format!("{}{k}: ", "  ".repeat(depth)));
+                match v {
+                    Value::Dictionary(inner) if depth < 4 => {
+                        out.push_str("dict\n");
+                        walk(inner, depth + 1, out);
+                    }
+                    Value::Dictionary(_) => out.push_str("dict ...\n"),
+                    Value::Array(a) => out.push_str(&format!("array[{}]\n", a.len())),
+                    Value::String(_) => out.push_str("string\n"),
+                    Value::Integer(_) => out.push_str("integer\n"),
+                    Value::Boolean(_) => out.push_str("bool\n"),
+                    Value::Data(_) => out.push_str("data\n"),
+                    _ => out.push_str("other\n"),
+                }
+            }
+        }
+        let mut out = String::new();
+        walk(&self.0, 0, &mut out);
+        out
     }
 
     pub fn account_info(&self) -> Option<&Dictionary> {
@@ -89,14 +122,52 @@ impl AccountSettings {
         self.token("cloudKitToken").map(CloudKitToken::from)
     }
 
+    /// Every token the login returned, by name (`mmeAuthToken`, `cloudKitToken`…).
+    pub fn tokens(&self) -> BTreeMap<String, String> {
+        self.0
+            .get("tokens")
+            .and_then(Value::as_dictionary)
+            .into_iter()
+            .flatten()
+            .filter_map(|(name, value)| Some((name.clone(), value.as_string()?.to_owned())))
+            .filter(|(_, value)| !value.is_empty())
+            .collect()
+    }
+
+    /// Each provisioned `com.apple.Dataclass.*` with its string properties, such as `url`.
+    pub fn dataclasses(&self) -> BTreeMap<String, BTreeMap<String, String>> {
+        let mut dataclasses = BTreeMap::new();
+        let bags = ["mobilemeAccountInfo", "com.apple.mobileme"]
+            .iter()
+            .filter_map(|bag| self.0.get(*bag)?.as_dictionary())
+            .chain(std::iter::once(&self.0));
+        for bag in bags {
+            for (name, properties) in bag {
+                let Some(properties) = properties.as_dictionary() else {
+                    continue;
+                };
+                if !name.starts_with("com.apple.Dataclass.") || dataclasses.contains_key(name) {
+                    continue;
+                }
+                let properties = properties
+                    .iter()
+                    .filter_map(|(key, value)| Some((key.clone(), value.as_string()?.to_owned())))
+                    .collect();
+                dataclasses.insert(name.clone(), properties);
+            }
+        }
+        dataclasses
+    }
+
     pub fn service(&self, dataclass: &str) -> Option<&Dictionary> {
         // Delegate login returns dataclasses directly; get_account_settings
-        // groups them under mobilemeAccountInfo (the AOSKit account bag).
-        let services = match self.0.get("mobilemeAccountInfo") {
-            Some(value) => value.as_dictionary()?,
-            None => &self.0,
-        };
-        services.get(dataclass)?.as_dictionary()
+        // groups them under mobilemeAccountInfo (the AOSKit account bag), or
+        // (measured 26 Oct 2026) under com.apple.mobileme.
+        ["mobilemeAccountInfo", "com.apple.mobileme"]
+            .iter()
+            .filter_map(|bag| self.0.get(*bag)?.as_dictionary())
+            .chain(std::iter::once(&self.0))
+            .find_map(|services| services.get(dataclass)?.as_dictionary())
     }
 
     fn token(&self, name: &str) -> Option<String> {
@@ -162,6 +233,34 @@ pub fn login_request_builder(
         .body(dict_to_body(request)))
 }
 
+/// The delegate login an iPhone's setup flow (and iCloudHelper) sends:
+/// `setup/iosbuddy/loginDelegates`, with the Apple ID and the PET in the body as
+/// well as in Basic authentication. Answered like `login_request_builder`'s
+/// request, so `login` finishes it.
+pub fn login_delegates_request_builder(
+    session: &AccountHTTPSession<'_, '_>,
+    apple_id: &str,
+    token: &PasswordEquivalentToken,
+) -> ADIResult<RequestBuilder> {
+    let request = dict! {
+        "apple-id": apple_id.trim(),
+        "client-id": session.http_session.device().device_uuid.as_str(),
+        "delegates": dict! { "com.apple.mobileme": Dictionary::new() },
+        "password": token.as_ref(),
+    };
+
+    Ok(session
+        .anisette_request_builder(
+            Method::POST,
+            "https://setup.icloud.com/setup/iosbuddy/loginDelegates",
+        )?
+        .header("X-Apple-ADSID", session.alt_dsid.as_ref())
+        .header("Content-Type", "text/plist")
+        .header("Accept", "application/x-plist")
+        .basic_auth(apple_id.trim(), Some(token.as_ref()))
+        .body(dict_to_body(request)))
+}
+
 /// Finish a request made by `login_request_builder`, checking both status levels.
 pub async fn login(request: RequestBuilder) -> Result<AccountSettings, LoginError> {
     let response = request.send().await?.error_for_status()?.bytes().await?;
@@ -181,6 +280,7 @@ pub fn parse_login_response(response: &[u8]) -> Result<AccountSettings, LoginErr
         (None, None) => Err(LoginError::InvalidResponse("status")),
     }?;
 
+    let top_dsid = response.remove("dsid");
     let mut delegate = response
         .remove("delegates")
         .and_then(Value::into_dictionary)
@@ -195,11 +295,16 @@ pub fn parse_login_response(response: &[u8]) -> Result<AccountSettings, LoginErr
         None => Err(LoginError::InvalidResponse("MobileMe delegate status")),
     }?;
 
-    delegate
+    let mut data = delegate
         .remove("service-data")
         .and_then(Value::into_dictionary)
-        .map(AccountSettings)
-        .ok_or(LoginError::InvalidResponse("MobileMe service data"))
+        .ok_or(LoginError::InvalidResponse("MobileMe service data"))?;
+    if let Some(dsid) = top_dsid
+        && !data.contains_key("dsid")
+    {
+        data.insert("dsid".into(), dsid);
+    }
+    Ok(AccountSettings(data))
 }
 
 #[derive(Debug, Error)]
@@ -281,6 +386,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn dataclasses_come_from_every_settings_bag() {
+        let settings = AccountSettings(dict! {
+            "com.apple.Dataclass.Contacts": dict! { "url": "https://p1-contacts.icloud.com:443", "port": 1 },
+            "mobilemeAccountInfo": dict! {
+                "com.apple.Dataclass.Calendars": dict! { "url": "https://p1-caldav.icloud.com:443" },
+                "com.apple.Dataclass.Contacts": dict! { "url": "https://p2-contacts.icloud.com:443" },
+            },
+            "appleAccountInfo": dict! { "dsPrsID": 1234 },
+        });
+        let dataclasses = settings.dataclasses();
+        assert_eq!(dataclasses.len(), 2);
+        // The AOSKit bag wins, as in `service`; non-string properties are left out.
+        assert_eq!(
+            dataclasses["com.apple.Dataclass.Contacts"]
+                .iter()
+                .collect::<Vec<_>>(),
+            [(
+                &"url".to_string(),
+                &"https://p2-contacts.icloud.com:443".to_string()
+            )]
+        );
+    }
+
+    #[test]
     fn login_response_yields_the_service_data() {
         let response = |status: i64, delegate_status: i64| {
             let response = dict! {
@@ -302,6 +431,11 @@ mod tests {
 
         let settings = parse_login_response(&response(0, 0)).unwrap();
         assert_eq!(settings.ds_id(), Some(DSID("1234".to_string())));
+        // Empty tokens are not tokens.
+        assert_eq!(
+            settings.tokens().into_iter().collect::<Vec<_>>(),
+            [("mmeAuthToken".to_string(), "token".to_string())]
+        );
         assert_eq!(settings.mme_token().unwrap().as_ref(), "token");
         assert!(settings.cloudkit_token().is_none());
 

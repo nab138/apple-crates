@@ -402,6 +402,43 @@ pub(super) fn header_token(
     }
 }
 
+/// Parse a `base64(service:token:duration)` header. The password-equivalent token
+/// carries no issue time: it counts from its receipt.
+pub(super) fn pe_header_token(
+    value: &HeaderValue,
+    name: &'static str,
+) -> Result<(String, RawToken), ResponseTokenError> {
+    let value = BASE64_STANDARD
+        .decode(value.as_bytes())
+        .map_err(|_| ResponseTokenError::InvalidHeader(name))?;
+    let value = String::from_utf8(value).map_err(|_| ResponseTokenError::InvalidHeader(name))?;
+    let fields: Vec<&str> = value.split(':').collect();
+    match fields.as_slice() {
+        [service, token, duration] if !service.is_empty() && !token.is_empty() => {
+            let duration: u64 = duration
+                .parse()
+                .map_err(|_| ResponseTokenError::InvalidHeader(name))?;
+            let received = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_err(|_| ResponseTokenError::InvalidHeader(name))?
+                .as_millis() as u64;
+            let expiry_epoch_millis = duration
+                .checked_mul(1000)
+                .and_then(|duration| received.checked_add(duration))
+                .ok_or(ResponseTokenError::InvalidHeader(name))?;
+            Ok((
+                service.to_string(),
+                RawToken {
+                    token: token.to_string(),
+                    duration,
+                    expiry_epoch_millis,
+                },
+            ))
+        }
+        _ => Err(ResponseTokenError::InvalidHeader(name)),
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum ResponseTokenError {
     #[error("Invalid authentication response header: {0}")]
@@ -412,6 +449,28 @@ pub enum ResponseTokenError {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn password_equivalent_token_header_counts_from_receipt() {
+        let value =
+            HeaderValue::from_str(&BASE64_STANDARD.encode("com.apple.gs.idms.pet:secret:300"))
+                .unwrap();
+        let before = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let (service, token) = pe_header_token(&value, "x-apple-pe-token").unwrap();
+        assert_eq!(service, "com.apple.gs.idms.pet");
+        assert_eq!((token.token.as_str(), token.duration), ("secret", 300));
+        assert!(token.expiry_epoch_millis >= before + 300_000);
+        for bad in ["a:b", "a:b:c", "a::300", ":b:300", "a:b:300:1"] {
+            let value = HeaderValue::from_str(&BASE64_STANDARD.encode(bad)).unwrap();
+            assert!(
+                pe_header_token(&value, "x-apple-pe-token").is_err(),
+                "{bad}"
+            );
+        }
+    }
+
     use super::*;
 
     fn encoded(value: impl AsRef<[u8]>) -> HeaderValue {

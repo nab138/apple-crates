@@ -44,6 +44,8 @@ pub enum AuthenticatedRequestError {
     Network(#[from] reqwest::Error),
     #[error("Invalid server response: {0}")]
     InvalidResponse(plist::Error),
+    #[error("Invalid device list: {0}")]
+    InvalidDeviceList(serde_json::Error),
 }
 
 pub type AuthenticatedRequestResult<T> = Result<T, AuthenticatedRequestError>;
@@ -98,6 +100,26 @@ impl Serialize for CheckInEvent {
             },
         })
     }
+}
+
+#[derive(Deserialize)]
+struct TrustedDeviceList {
+    #[serde(default)]
+    devices: Vec<TrustedDevice>,
+}
+
+/// A device in the Apple Account's list. The wire names are `AATrustedDevice`'s.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrustedDevice {
+    pub id: Option<String>,
+    pub name: Option<String>,
+    pub model_name: Option<String>,
+    pub os_version: Option<String>,
+    pub current_device: Option<bool>,
+    pub list_image_location: Option<String>,
+    pub list_image_location2x: Option<String>,
+    pub list_image_location3x: Option<String>,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -200,6 +222,41 @@ impl<'lt, 'adi> HeartbeatHTTPSession<'lt, 'adi> {
         Ok(dict)
     }
 
+    /// The devices the Apple Account trusts, as AppleAccount's `AADeviceList` requests them.
+    pub async fn fetch_trusted_devices(&self) -> AuthenticatedRequestResult<Vec<TrustedDevice>> {
+        let url_bag = self.http_session.http_session.url_bag();
+        let url = ["trustedDevices", "deviceListUrl"]
+            .into_iter()
+            .find_map(|key| url_bag.get(key).and_then(Value::as_string))
+            .ok_or(AuthenticatedRequestError::InvalidURLBag);
+        if url.is_err() {
+            log::debug!(
+                "No device list URL in the URL bag; keys: {}",
+                url_bag.keys().cloned().collect::<Vec<_>>().join(", ")
+            );
+        }
+        let url = url?;
+
+        let response = self
+            .heartbeat_request_builder(Method::GET, url)?
+            .header("Accept", "application/json")
+            .send()
+            .await?
+            .error_for_status()?
+            .bytes()
+            .await?;
+
+        // The request asks for JSON; the other GrandSlam services answer in property lists.
+        let list: TrustedDeviceList = if response.trim_ascii_start().starts_with(b"{") {
+            serde_json::from_slice(&response)
+                .map_err(AuthenticatedRequestError::InvalidDeviceList)?
+        } else {
+            plist::from_bytes(&response).map_err(AuthenticatedRequestError::InvalidResponse)?
+        };
+
+        Ok(list.devices)
+    }
+
     /// Check-in succeeds on HTTP 200; AuthKitWin does not interpret its response body.
     pub async fn post_data(&self, device_data: DeviceData) -> Result<(), PostDataError> {
         let post_data = plist::to_value(&device_data).map_err(PostDataError::Serialization)?;
@@ -225,6 +282,13 @@ impl<'lt, 'adi> HeartbeatHTTPSession<'lt, 'adi> {
 
         let status = response.status();
         if status == StatusCode::OK {
+            // macOS reads `livenessNonce`, `attestationNonce`, `sendAttestationOSVersion`
+            // and `actionNeeded` here. A development diagnostic: the reply, verbatim.
+            if let Ok(body) = response.bytes().await
+                && let Ok(reply) = plist::from_bytes::<Dictionary>(&body)
+            {
+                log::debug!("Check-in response: {reply:?}");
+            }
             return Ok(());
         }
         // A rejected check-in may explain itself in a GrandSlam status dictionary.
@@ -242,5 +306,25 @@ impl<'lt, 'adi> HeartbeatHTTPSession<'lt, 'adi> {
             )?;
         }
         Err(PostDataError::HttpStatus(status))
+    }
+}
+
+#[cfg(test)]
+mod trusted_device_tests {
+    use super::*;
+
+    #[test]
+    fn reads_the_displayed_device_fields_and_ignores_the_rest() {
+        let list: TrustedDeviceList = serde_json::from_str(
+            r#"{"status":0,"manageDevices":true,"devices":[
+                {"id":"A1","name":"Ada's Mac","modelName":"MacBook Pro 14\"","osVersion":"macOS 15",
+                 "currentDevice":true,"pushToken":"secret"},
+                {"name":"Phone"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(list.devices.len(), 2);
+        assert_eq!(list.devices[0].name.as_deref(), Some("Ada's Mac"));
+        assert_eq!(list.devices[0].current_device, Some(true));
+        assert!(list.devices[1].id.is_none());
     }
 }

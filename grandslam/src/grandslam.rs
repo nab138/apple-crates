@@ -81,7 +81,7 @@ pub async fn http_session_with_idms_env(
     client_bundle_info: BundleInformation<'_>,
     idms_env: usize,
 ) -> Result<HTTPSession<'_>, HTTPSessionCreationError> {
-    http_session_with_custom_bag_url(device, client_bundle_info, bag_url(idms_env)).await
+    http_session_with_bag_url(device, client_bundle_info, bag_url(idms_env)).await
 }
 
 pub(crate) fn parse_url_bag_response(url_bag_response: &[u8]) -> Result<URLBag, URLBagError> {
@@ -94,10 +94,10 @@ pub(crate) fn parse_url_bag_response(url_bag_response: &[u8]) -> Result<URLBag, 
         .ok_or(URLBagError::InvalidUrlBag)
 }
 
-pub async fn http_session_with_custom_bag_url<'lt>(
+pub async fn http_session_with_bag_url<'lt>(
     device: Device,
     client_bundle_info: BundleInformation<'lt>,
-    url: &str,
+    bag_url: &str,
 ) -> Result<HTTPSession<'lt>, HTTPSessionCreationError> {
     let http_session = BasicHTTPSession::new(
         device,
@@ -106,7 +106,7 @@ pub async fn http_session_with_custom_bag_url<'lt>(
     )?;
 
     let url_bag_response = http_session
-        .request_builder(Method::GET, url)
+        .request_builder(Method::GET, bag_url)
         .send()
         .await?
         .error_for_status()?
@@ -232,10 +232,29 @@ pub struct ContinuationToken(String);
 
 impl ContinuationToken {
     /// Read the continuation token independently of other response headers.
+    ///
+    /// Apple's `akd` hands `X-Apple-I-CK` to `idmsTokenWithBase64String:`: the
+    /// header is `base64(token)` or `base64(token:number)`, and the token is the
+    /// decoded text. A continuation token from the first login reply (`ck`) is
+    /// already plain text and needs no decoding.
     pub fn from_response_headers(
         headers: &reqwest::header::HeaderMap,
     ) -> Result<Option<ContinuationToken>, ResponseTokenError> {
-        Ok(account::header_text(headers, "x-apple-i-ck")?.map(ContinuationToken))
+        const NAME: &str = "x-apple-i-ck";
+        let Some(text) = account::header_text(headers, NAME)? else {
+            return Ok(None);
+        };
+        let decoded = BASE64_STANDARD
+            .decode(text.as_bytes())
+            .map_err(|_| ResponseTokenError::InvalidHeader(NAME))?;
+        let decoded =
+            String::from_utf8(decoded).map_err(|_| ResponseTokenError::InvalidHeader(NAME))?;
+        let token = decoded
+            .split(':')
+            .next()
+            .filter(|token| !token.is_empty())
+            .ok_or(ResponseTokenError::InvalidHeader(NAME))?;
+        Ok(Some(ContinuationToken(token.to_string())))
     }
 }
 
@@ -261,10 +280,21 @@ pub async fn login_with_continuation_token(
     user: &str,
     continuation_token: &ContinuationToken,
 ) -> AuthResult {
+    login_with_continuation_token_created(http_session, user, continuation_token, None).await
+}
+
+/// Like `login_with_continuation_token`, also sending when the token was received
+/// (`ckcts`, epoch milliseconds), as macOS does.
+pub async fn login_with_continuation_token_created(
+    http_session: &AnisetteHTTPSession<'_, '_>,
+    user: &str,
+    continuation_token: &ContinuationToken,
+    created_millis: Option<u64>,
+) -> AuthResult {
     login_with_credential(
         http_session,
         user,
-        LoginCredential::ContinuationToken(continuation_token),
+        LoginCredential::ContinuationToken(continuation_token, created_millis),
     )
     .await
 }
@@ -272,7 +302,7 @@ pub async fn login_with_continuation_token(
 #[derive(Clone, Copy)]
 enum LoginCredential<'lt> {
     Password(&'lt str),
-    ContinuationToken(&'lt ContinuationToken),
+    ContinuationToken(&'lt ContinuationToken, Option<u64>),
 }
 
 async fn login_with_credential(
@@ -290,8 +320,11 @@ async fn login_with_credential(
         let mut cpd = build_client_provided_data(http_session)?;
 
         match credential {
-            LoginCredential::ContinuationToken(_) => {
+            LoginCredential::ContinuationToken(_, created_millis) => {
                 cpd.insert("ckauth".into(), true.into());
+                if let Some(created_millis) = created_millis {
+                    cpd.insert("ckcts".into(), created_millis.into());
+                }
             }
             LoginCredential::Password(_) => {
                 cpd.insert("bootstrap".into(), true.into());
@@ -379,7 +412,7 @@ async fn login_with_credential(
 
     let secret = match credential {
         LoginCredential::Password(password) => password,
-        LoginCredential::ContinuationToken(ck) => ck.0.as_str(),
+        LoginCredential::ContinuationToken(ck, _) => ck.0.as_str(),
     }
     .as_bytes();
 
@@ -550,4 +583,49 @@ fn decrypt_server_provided_data(
         })?;
 
     Ok(ServerProvidedData(server_provided_data))
+}
+
+#[cfg(test)]
+mod continuation_token_tests {
+    use super::*;
+    use reqwest::header::{HeaderMap, HeaderValue};
+
+    fn headers(value: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-apple-i-ck", HeaderValue::from_str(value).unwrap());
+        headers
+    }
+
+    fn token(headers: &HeaderMap) -> Option<String> {
+        ContinuationToken::from_response_headers(headers)
+            .unwrap()
+            .map(|token| token.0)
+    }
+
+    #[test]
+    fn the_header_is_the_base64_of_the_token() {
+        let encoded = BASE64_STANDARD.encode("abc123def456");
+        assert_eq!(token(&headers(&encoded)).as_deref(), Some("abc123def456"));
+    }
+
+    #[test]
+    fn a_trailing_number_is_not_part_of_the_token() {
+        let encoded = BASE64_STANDARD.encode("abc123:2592000");
+        assert_eq!(token(&headers(&encoded)).as_deref(), Some("abc123"));
+    }
+
+    #[test]
+    fn a_missing_header_is_no_token_and_a_malformed_one_is_an_error() {
+        assert_eq!(token(&HeaderMap::new()), None);
+        for bad in ["not base64!", ""] {
+            let mut headers = HeaderMap::new();
+            headers.insert("x-apple-i-ck", HeaderValue::from_str(bad).unwrap());
+            assert!(ContinuationToken::from_response_headers(&headers).is_err());
+        }
+        // Decodes, but to nothing.
+        assert!(
+            ContinuationToken::from_response_headers(&headers(&BASE64_STANDARD.encode(":5")))
+                .is_err()
+        );
+    }
 }
