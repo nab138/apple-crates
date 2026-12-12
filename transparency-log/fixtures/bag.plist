@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<!DOCTYPE plist PUBLIC "-//Apple Computer//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>build-version</key><string>2644B-51</string>
+  <key>bag-type</key><string>standard</string>
+  <key>platform</key><string>atresearch</string>
+  <key>uuid</key><string>6d7d68dc-a21a-4342-806a-5263fd744287</string>
+  <key>bag-expiry-timestamp</key><integer>1794978698908</integer>
+  <key>at-researcher-public-keys</key><string>https://kttcc-prod.ess.apple.com:443/at_researcher/public_keys</string>
+  <key>at-researcher-list-trees</key><string>https://kttcc-prod.ess.apple.com:443/at_researcher/list_trees</string>
+  <key>at-researcher-log-leaves</key><string>https://kttcc-prod.ess.apple.com:443/at_researcher/log_leaves</string>
+  <key>at-researcher-log-head</key><string>https://kttcc-prod.ess.apple.com:443/at_researcher/log_head</string>
+  <key>at-researcher-consistency-proof</key><string>https://kttcc-prod.ess.apple.com:443/at_researcher/consistency_proof</string>
+  <key>at-researcher-log-inclusion-proof</key><string>https://kttcc-prod.ess.apple.com:443/at_researcher/log_inclusion_proof</string>
+  <key>ttr-enabled</key><integer>0</integer>
+</dict>
+</plist>

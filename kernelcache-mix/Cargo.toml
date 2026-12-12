@@ -1,0 +1,20 @@
+[package]
+name = "kernelcache-mix"
+license = "MPL-2.0"
+version = "0.1.0"
+description = "Mix an iPhone-virtualisation kernelcache from a research board's, with vphone-cli's recipes"
+edition = "2024"
+
+[dependencies]
+flate2 = "1"
+kernel-collection.workspace = true
+kernelcache-unlink.workspace = true
+log = "0.4"
+plist.workspace = true
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

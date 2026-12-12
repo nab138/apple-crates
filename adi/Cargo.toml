@@ -1,12 +1,11 @@
 [package]
 name = "adi"
+license = "MPL-2.0"
 version = "0.1.0"
 edition = "2024"
 
 [dependencies]
 bincode = { version = "2.0", default-features = false, features = ["std", "serde"] }
+log = "0.4.29"
 serde = { version = "1.0", features = ["derive"] }
 thiserror.workspace = true
-
-[dev-dependencies]
-log = "0.4.29"

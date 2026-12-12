@@ -1,5 +1,5 @@
-use crate::grandslam::parse_url_bag_response;
-use crate::http_session::{AppleError, HTTPSession, URLBagError};
+use crate::http_session::HTTPSession;
+use crate::url_bag::URLBagError;
 use reqwest::Method;
 use thiserror::Error;
 
@@ -7,21 +7,20 @@ use thiserror::Error;
 pub enum URLSwitchingError {
     #[error("Failed to connect to server: {0}")]
     Reqwest(#[from] reqwest::Error),
-    #[error("Failed to perform the URL switch: {0}")]
-    AppleError(AppleError),
     #[error("Failed to parse the provided URL bag: {0}")]
     URLBag(#[from] URLBagError),
 }
 
-/// Fetches a replacement URL bag from the original bag lookup URL.
-/// `idata` is the opaque data from `AuthOutcome::UrlSwitchingRequired`, not a URL.
+/// Fetches a replacement URL bag from the original bag lookup URL, in the format of the
+/// session's current one. `idata` is the opaque data from `AuthOutcome::URLSwitchingRequired`,
+/// not a URL.
 pub async fn url_switch(
-    http_session: &mut HTTPSession<'_>,
+    http_session: &mut HTTPSession,
     bag_lookup_url: &str,
     idata: &str,
 ) -> Result<(), URLSwitchingError> {
     let url_bag_response = http_session
-        .request_builder(Method::GET, bag_lookup_url)
+        .http_request_builder(Method::GET, bag_lookup_url)
         .query(&[("idata", idata)])
         .send()
         .await?
@@ -29,9 +28,9 @@ pub async fn url_switch(
         .bytes()
         .await?;
 
-    let url_bag = parse_url_bag_response(&url_bag_response)?;
+    let url_bag = http_session.url_bag.parse_replacement(&url_bag_response)?;
 
-    http_session.url_switch(url_bag);
+    http_session.replace_url_bag(url_bag);
 
     Ok(())
 }

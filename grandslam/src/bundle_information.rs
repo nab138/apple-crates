@@ -1,9 +1,8 @@
-#[derive(Clone)]
-pub struct BundleInformation<'lt> {
-    // Maybe simplify to 'static?
-    pub bundle_name: &'lt str,
-    pub bundle_identifier: &'lt str,
-    pub bundle_version: &'lt str,
+#[derive(Debug, Clone, Copy)]
+pub struct BundleInformation {
+    pub bundle_name: &'static str,
+    pub bundle_identifier: &'static str,
+    pub bundle_version: &'static str,
 }
 
 /// AuthKit from macOS 15.6.1

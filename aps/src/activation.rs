@@ -1,30 +1,14 @@
+use crate::certified_key::{CertifiedKey, IdentityError, certificate_request};
 use plist::{Dictionary, Value};
 use plist_macros::dict;
 use reqwest::Client;
-use rsa::pkcs8::{DecodePublicKey, EncodePublicKey};
+use rsa::RsaPrivateKey;
 use rsa::rand_core::OsRng;
-use rsa::{Pkcs1v15Sign, RsaPrivateKey, RsaPublicKey};
-use sha1::{Digest, Sha1};
 use thiserror::Error;
 use uuid::Uuid;
 use x509_cert::Certificate;
-use x509_cert::der::asn1::{Any, BitString};
 use x509_cert::der::pem::LineEnding;
-use x509_cert::der::{Decode, DecodePem, Encode, EncodePem};
-use x509_cert::request::{CertReq, CertReqInfo};
-use x509_cert::spki::{AlgorithmIdentifierOwned, ObjectIdentifier, SubjectPublicKeyInfoOwned};
-
-#[derive(Debug, Error)]
-pub enum IdentityError {
-    #[error("Invalid RSA private key: {0}")]
-    PrivateKey(#[from] rsa::Error),
-    #[error("Invalid device certificate: {0}")]
-    Certificate(#[from] x509_cert::der::Error),
-    #[error("Invalid certificate public key: {0}")]
-    PublicKey(#[from] rsa::pkcs8::spki::Error),
-    #[error("The certificate does not match the private key")]
-    KeyMismatch,
-}
+use x509_cert::der::{DecodePem, Encode, EncodePem};
 
 #[derive(Debug, Error)]
 pub enum ActivationError<E> {
@@ -76,49 +60,24 @@ pub trait ActivationSigner {
 /// Keep both when persisting an identity; a token alone cannot authenticate APS.
 #[derive(Clone)]
 pub struct PushIdentity {
-    certificate: Vec<u8>,
-    private_key: RsaPrivateKey,
+    certified_key: CertifiedKey,
 }
 
 impl PushIdentity {
     /// Imports a DER device certificate and checks that it matches the key.
     pub fn new(certificate: Vec<u8>, private_key: RsaPrivateKey) -> Result<Self, IdentityError> {
-        private_key.validate()?;
-
-        let public_key = RsaPublicKey::from_public_key_der(
-            &Certificate::from_der(&certificate)?
-                .tbs_certificate
-                .subject_public_key_info
-                .to_der()?,
-        )?;
-
-        if public_key != private_key.to_public_key() {
-            Err(IdentityError::KeyMismatch)
-        } else {
-            Ok(PushIdentity {
-                certificate,
-                private_key,
-            })
-        }
+        Ok(PushIdentity {
+            certified_key: CertifiedKey::new(certificate, private_key)?,
+        })
     }
 
     pub fn certificate(&self) -> &[u8] {
-        &self.certificate
+        self.certified_key.certificate()
     }
 
     pub fn private_key(&self) -> &RsaPrivateKey {
-        &self.private_key
+        self.certified_key.private_key()
     }
-}
-
-pub(crate) fn sign_sha1(key: &RsaPrivateKey, data: &[u8]) -> Result<Vec<u8>, rsa::Error> {
-    // SHA-1 DigestInfo (OID 1.3.14.3.2.26), followed by the 20-byte hash.
-    let mut digest_info = [0; 35];
-    digest_info[..15].copy_from_slice(&[
-        0x30, 0x21, 0x30, 0x09, 0x06, 0x05, 0x2b, 0x0e, 0x03, 0x02, 0x1a, 0x05, 0x00, 0x04, 0x14,
-    ]);
-    digest_info[15..].copy_from_slice(&Sha1::digest(data));
-    key.sign_with_rng(&mut OsRng, Pkcs1v15Sign::new_unprefixed(), &digest_info)
 }
 
 /// Generates a device key and CSR, then requests an activation certificate.
@@ -139,7 +98,7 @@ pub async fn activate<S: ActivationSigner>(
         "UniqueDeviceID": device.unique_device_id,
         "ActivationState": "Unactivated",
         "ActivationRandomness": Uuid::new_v4().to_string().to_uppercase(),
-        "DeviceCertRequest": Value::Data(certificate_request(&private_key)?.into_bytes()),
+        "DeviceCertRequest": Value::Data(pem_certificate_request(&private_key)?.into_bytes()),
     };
 
     let mut activation_info_xml = Vec::new();
@@ -181,27 +140,8 @@ pub async fn activate<S: ActivationSigner>(
 }
 
 /// A PEM certificate signing request for the device key, signed with RSA/SHA-1.
-fn certificate_request<E>(private_key: &RsaPrivateKey) -> Result<String, ActivationError<E>> {
-    let info = CertReqInfo {
-        version: Default::default(),
-        subject: "CN=Client Push Certificate".parse()?,
-        public_key: SubjectPublicKeyInfoOwned::from_der(
-            private_key.to_public_key().to_public_key_der()?.as_bytes(),
-        )?,
-        attributes: Default::default(),
-    };
-
-    let signature = sign_sha1(private_key, &info.to_der()?)?;
-    let request = CertReq {
-        info,
-        algorithm: AlgorithmIdentifierOwned {
-            // sha1WithRSAEncryption
-            oid: ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.5"),
-            parameters: Some(Any::null()),
-        },
-        signature: BitString::from_bytes(&signature)?,
-    };
-
+fn pem_certificate_request<E>(private_key: &RsaPrivateKey) -> Result<String, ActivationError<E>> {
+    let request = certificate_request(private_key, "Client Push Certificate")?;
     Ok(request.to_pem(LineEnding::LF)?)
 }
 

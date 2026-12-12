@@ -1,10 +1,10 @@
 // TODO move this to another crate
 
 use crate::CoreADIDispatcherFn;
-use adi::core_adi::{CoreADIADIProxy, CoreADIParameters, CoreADIProxy};
-use adi::proxy::ADIError;
+use adi::ADIError;
+use adi::core_adi::{CoreADI, CoreADIDispatch, CoreADIParameters, DISPATCH_SYMBOL};
 use md5::{Digest, Md5};
-use std::ffi::{CStr, OsStr, OsString};
+use std::ffi::{CStr, CString, OsStr, OsString};
 use std::io;
 use std::io::{Read, Seek, SeekFrom};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
@@ -354,13 +354,14 @@ pub enum WindowsCoreADILoadingError {
 }
 
 /// Owns the DLL and uses its directory for dependency resolution, without changing PATH.
-pub struct WindowsCoreADIProxy {
+pub struct WindowsDispatch {
     module: HMODULE,
     dispatcher: CoreADIDispatcherFn,
 }
 
-impl WindowsCoreADIProxy {
-    pub fn open(path: &Path) -> Result<Self, WindowsCoreADILoadingError> {
+impl WindowsDispatch {
+    /// Loads the DLL and initializes it.
+    pub fn open(path: &Path) -> Result<CoreADI<Self>, WindowsCoreADILoadingError> {
         let path = std::fs::canonicalize(path)?;
         let module = unsafe {
             LoadLibraryExW(
@@ -372,14 +373,16 @@ impl WindowsCoreADIProxy {
         if module.is_null() {
             return Err(io::Error::last_os_error().into());
         }
+        // UNWRAP safety: the symbol name is a constant without NUL bytes.
+        let symbol_name = CString::new(DISPATCH_SYMBOL).expect("The dispatch symbol has no NUL");
         let symbol =
-            unsafe { GetProcAddress(module, c"vdfut768ig".as_ptr().cast()) }.ok_or_else(|| {
+            unsafe { GetProcAddress(module, symbol_name.as_ptr().cast()) }.ok_or_else(|| {
                 let error = io::Error::last_os_error();
                 unsafe { FreeLibrary(module) };
                 error
             })?;
 
-        let proxy = WindowsCoreADIProxy {
+        let dispatch = WindowsDispatch {
             module,
             dispatcher: unsafe {
                 std::mem::transmute::<unsafe extern "system" fn() -> isize, CoreADIDispatcherFn>(
@@ -387,20 +390,19 @@ impl WindowsCoreADIProxy {
                 )
             },
         };
-        proxy.initialize()?;
-        Ok(proxy)
+        // On failure the dispatch is dropped, which frees the DLL.
+        Ok(CoreADI::new(dispatch)?)
     }
 }
 
-impl CoreADIProxy for WindowsCoreADIProxy {
+impl CoreADIDispatch for WindowsDispatch {
     unsafe fn dispatch(&self, code: u32, parameters: *const CoreADIParameters) -> i32 {
         unsafe { (self.dispatcher)(code, parameters) }
     }
 }
 
-impl Drop for WindowsCoreADIProxy {
+impl Drop for WindowsDispatch {
     fn drop(&mut self) {
-        let _ = self.finalize();
         unsafe {
             FreeLibrary(self.module);
         }

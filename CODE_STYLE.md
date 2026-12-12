@@ -19,8 +19,13 @@ apple-crates and Antarctic. When this file and those crates disagree, the crates
 
 - Plain data has `pub` fields and is built with struct literals: no builders, setters or getters.
 - Tokens and identifiers are tuple newtypes with a private field, `From<String>` and `AsRef<str>`.
-- Session layers wrap the layer below (`pub http_session: Inner` plus one credential, `new(inner,
-  credential)`) and forward its request builders by hand. No `Deref`, no generic service traits.
+- Session layers wrap the layer below (`pub <inner_type_in_snake_case>: Inner` plus one credential,
+  `new(inner, credential)`) and forward its request builders by hand. No `Deref`, no generic service
+  traits. Name the field after the wrapped type (`anisette_http_session: AnisetteHTTPSession`), so a
+  chain of accesses says which layer it reaches.
+- A field whose value other state was derived from (headers baked into a client) is private, with
+  a getter. Outer layers forward the inner layer's getters so callers don't depend on the nesting
+  depth. Otherwise, no getter sits next to a `pub` field.
 - Small traits, with associated consts or types. Generics only for compile-time typing; `&dyn Trait`
   for runtime providers. Bounds inline, no `where` clauses. Implement `From`, never `Into`.
 - Protocol states that aren't failures are variants of an outcome enum returned in `Ok`.

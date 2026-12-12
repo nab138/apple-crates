@@ -1,25 +1,24 @@
 mod account;
 mod anisette;
 mod app;
+mod authenticate;
 mod heartbeat;
 mod identity;
-mod secondary_actions;
+mod piggyback;
+mod session;
 pub mod tokens;
 mod url_switch;
 
-use crate::bundle_information::BundleInformation;
-use crate::device::Device;
-use crate::http_session::{
-    AnisetteHTTPSession, AppleError, BasicHTTPSession, HTTPSession, HTTPSessionCreationError,
-    URLBag, URLBagError, parse_status,
-};
+use crate::http_session::{AnisetteHTTPSession, AppleError, parse_status};
 use crate::plist_request::dict_to_body;
+use crate::url_bag::URLBagError;
 pub use account::*;
-use adi::proxy::{ADIError, ADIResult};
+use adi::proxy::{ADIError, ADIResult, GRANDSLAM_DS_ID};
 use aes::cipher::block_padding;
 use aes::cipher::block_padding::Pkcs7;
 pub use anisette::*;
 pub use app::*;
+pub use authenticate::*;
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
 use cbc::cipher::{BlockModeDecrypt, KeyIvInit};
@@ -27,106 +26,32 @@ use chrono::{Local, SecondsFormat};
 pub use heartbeat::*;
 use hmac::{Hmac, KeyInit, Mac};
 pub use identity::*;
+pub use piggyback::*;
 use plist::{Dictionary, Value};
 use plist_macros::{array, dict};
-use reqwest::{Certificate, Method};
+use reqwest::Method;
+pub use session::*;
 use sha2::{Digest, Sha256};
 use srp::ClientVerifier;
 use srp::groups::G2048;
 use thiserror::Error;
 pub use url_switch::*;
+use zeroize::Zeroizing;
 
-const ROOT_CA: &[u8] = include_bytes!("grandslam/root-ca.pem");
-
-/// Build an HTTP session for interacting with grandslam endpoints.
-/// It will connect to the default production servers, and identifies itself as the application
-/// described in `client_bundle_info` running on the device `device`.
-///
-/// ```no_run
-/// use grandslam::bundle_information::AUTH_KIT_BUNDLE_INFORMATION;
-/// use grandslam::device::Device;
-///
-/// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-/// let device = Device {
-///     device_model: "MacBookPro13,2".to_string(),
-///     operating_system_information: "macOS;15.6.1;24G90".to_string(),
-///     device_uuid: "A8B31C86-359B-4D95-8950-BA5DD8FFC46F".to_string(),
-/// };
-///
-/// let grandslam_http_session = grandslam::http_session(device, AUTH_KIT_BUNDLE_INFORMATION).await?;
-/// # Ok(())
-/// # }
-/// ```
-pub async fn http_session(
-    device: Device,
-    client_bundle_info: BundleInformation<'_>,
-) -> Result<HTTPSession<'_>, HTTPSessionCreationError> {
-    http_session_with_idms_env(device, client_bundle_info, 0).await
-}
-
-pub fn bag_url(idms_env: usize) -> &'static str {
-    const URL_FOR_IDMS_ENV: [&str; 4] = [
-        "https://gsa.apple.com/grandslam/GsService2/lookup",
-        // the other urls seem to be internal Apple servers.
-        "https://grandslam-uat.apple.com/grandslam/GsService2/lookup",
-        "https://grandslam-it.apple.com/grandslam/GsService2/lookup",
-        "https://grandslam-it3.apple.com/grandslam/GsService2/lookup",
-    ];
-
-    URL_FOR_IDMS_ENV[idms_env]
-}
-
-pub async fn http_session_with_idms_env(
-    device: Device,
-    client_bundle_info: BundleInformation<'_>,
-    idms_env: usize,
-) -> Result<HTTPSession<'_>, HTTPSessionCreationError> {
-    http_session_with_bag_url(device, client_bundle_info, bag_url(idms_env)).await
-}
-
-pub(crate) fn parse_url_bag_response(url_bag_response: &[u8]) -> Result<URLBag, URLBagError> {
-    let mut url_bag_response: Dictionary =
-        plist::from_bytes(url_bag_response).map_err(|_| URLBagError::Parsing)?;
-
-    url_bag_response
-        .remove("urls")
-        .and_then(Value::into_dictionary)
-        .ok_or(URLBagError::InvalidUrlBag)
-}
-
-pub async fn http_session_with_bag_url<'lt>(
-    device: Device,
-    client_bundle_info: BundleInformation<'lt>,
-    bag_url: &str,
-) -> Result<HTTPSession<'lt>, HTTPSessionCreationError> {
-    let http_session = BasicHTTPSession::new(
-        device,
-        client_bundle_info,
-        Some(Certificate::from_pem(ROOT_CA).expect("the bundled certificate is not valid??")),
-    )?;
-
-    let url_bag_response = http_session
-        .request_builder(Method::GET, bag_url)
-        .send()
-        .await?
-        .error_for_status()?
-        .bytes()
-        .await?;
-
-    let url_bag = parse_url_bag_response(&url_bag_response)
-        .map_err(|_| HTTPSessionCreationError::InvalidURLBagResponseStructure)?;
-
-    HTTPSession::new(http_session, url_bag)
-}
-
-#[derive(Debug)]
 pub enum AuthOutcome {
     Success(ServerProvidedData),
-    SecondaryActionRequired(Option<ServerProvidedData>, String),
+    SecondaryActionRequired {
+        data: Option<ServerProvidedData>,
+        /// The `au` of the status: a URL bag key, for `URLBag::url`.
+        action: String,
+    },
+    /// A secondary action without a web page (no `au`): the client drives it itself,
+    /// like iCloud for Windows does with piggybacking. See `ServerProvidedData::piggyback_offer`.
+    NativeSecondaryActionRequired(ServerProvidedData),
     AnisetteResyncRequired(Vec<u8>),
     AnisetteReprovisionRequired,
     /// Opaque `idata` to pass to `url_switch` with the original bag lookup URL.
-    UrlSwitchingRequired(String),
+    URLSwitchingRequired(String),
 }
 
 #[derive(Debug, Error)]
@@ -137,9 +62,9 @@ pub enum AuthError {
     Anisette(#[from] ADIError),
     #[error("Network error: {0}")]
     Network(#[from] reqwest::Error),
+    #[error("Invalid URL bag: {0}")]
+    URLBag(#[from] URLBagError),
     // vvv Internal errors vvv
-    #[error("Invalid URL bag")]
-    InvalidURLBag,
     #[error("Cannot parse server response from step {auth_step}: {error}")]
     Parsing { auth_step: u8, error: plist::Error },
     #[error("Invalid server response structure (censor private data before reporting): {0:?}")]
@@ -154,10 +79,8 @@ pub enum AuthError {
 
 pub type AuthResult = Result<AuthOutcome, AuthError>;
 
-pub fn build_client_provided_data(
-    http_session: &AnisetteHTTPSession<'_, '_>,
-) -> ADIResult<Dictionary> {
-    let adi_proxy = http_session.adi_proxy();
+pub fn build_client_provided_data(http_session: &AnisetteHTTPSession<'_>) -> ADIResult<Dictionary> {
+    let adi_proxy = http_session.adi_proxy;
     let device = http_session.device();
     let application_information = http_session.application_information();
 
@@ -165,15 +88,10 @@ pub fn build_client_provided_data(
         .to_utc()
         .to_rfc3339_opts(SecondsFormat::Secs, true);
 
-    let timezone = iana_time_zone::get_timezone().unwrap_or_else(|_| "UTC".to_string());
-    let locale = sys_locale::get_locale()
-        .unwrap_or_else(|| String::from("en-US"))
-        .replace('-', "_");
-
-    let routing_info = adi_proxy.get_idms_routing(GRANDSLAM_DSID)?;
+    let routing_info = adi_proxy.get_idms_routing(GRANDSLAM_DS_ID)?;
 
     let (mid, otp) = {
-        let (mid_b, otp_b) = adi_proxy.request_otp(GRANDSLAM_DSID)?;
+        let (mid_b, otp_b) = adi_proxy.request_otp(GRANDSLAM_DS_ID)?;
 
         let mid = BASE64_STANDARD.encode(mid_b);
         let otp = BASE64_STANDARD.encode(otp_b);
@@ -183,22 +101,33 @@ pub fn build_client_provided_data(
 
     let client_provided_data = dict! {
         "X-Apple-I-Client-Time": client_time,
-        "X-Apple-I-TimeZone": timezone,
-        "X-Apple-Locale": locale.clone(),
+        "X-Apple-I-TimeZone": device.locale.time_zone.clone(),
+        "X-Apple-Locale": device.locale.language.clone(),
 
         "X-Apple-I-MD": otp,
         "X-Apple-I-MD-M": mid,
         "X-Apple-I-MD-RINFO": routing_info.to_string(),
 
-        "X-Mme-Device-Id": device.device_uuid.clone(),
+        "X-Mme-Device-Id": device.uuid.clone(),
 
         "capp": application_information.bundle_name,
         "icscrec": true,
-        "loc": locale,
+        "loc": device.locale.language.clone(),
         "pbe": false,
         "prkgen": true,
         "svct": "iCloud",
     };
+
+    Ok(client_provided_data)
+}
+
+/// Like `build_client_provided_data`, with the piggyback keys iCloud for Windows sends.
+pub fn build_client_provided_data_with_piggyback(
+    http_session: &AnisetteHTTPSession<'_>,
+    piggyback: &Piggyback,
+) -> ADIResult<Dictionary> {
+    let mut client_provided_data = build_client_provided_data(http_session)?;
+    apply_piggyback(&mut client_provided_data, piggyback, http_session.device());
 
     Ok(client_provided_data)
 }
@@ -258,69 +187,59 @@ impl ContinuationToken {
     }
 }
 
-/// Authenticate with an Apple Account username or AltDSID and a password.
-/// Pass `alt_dsid.as_ref()` to use a typed `AltDsid`.
-pub async fn login(
-    http_session: &AnisetteHTTPSession<'_, '_>,
-    user: &str,
-    password: &str,
-) -> AuthResult {
-    login_with_credential(http_session, user, LoginCredential::Password(password)).await
+/// The account a login names, sent as GSA's `u`.
+#[derive(Clone, PartialEq, Eq)]
+pub enum AccountIdentifier {
+    AppleID(String),
+    /// akd renews accounts with a continuation token under their altDSID, so GSA takes it
+    /// there. I have not verified that it accepts one with a password.
+    AltDSID(AltDSID),
 }
 
-/// Authenticate using a previously issued continuation token instead of a password.
-///
-/// `user` may be an Apple Account username or AltDSID (`alt_dsid.as_ref()`).
-/// Use the account and device identity associated with the token. The server can
-/// still require a secondary action or reject a revoked token; callers decide
-/// whether to fall back to password authentication. Extract the token from the
-/// returned server-provided data again after success to pick up a replacement.
-pub async fn login_with_continuation_token(
-    http_session: &AnisetteHTTPSession<'_, '_>,
-    user: &str,
-    continuation_token: &ContinuationToken,
-) -> AuthResult {
-    login_with_continuation_token_created(http_session, user, continuation_token, None).await
-}
-
-/// Like `login_with_continuation_token`, also sending when the token was received
-/// (`ckcts`, epoch milliseconds), as macOS does.
-pub async fn login_with_continuation_token_created(
-    http_session: &AnisetteHTTPSession<'_, '_>,
-    user: &str,
-    continuation_token: &ContinuationToken,
-    created_millis: Option<u64>,
-) -> AuthResult {
-    login_with_credential(
-        http_session,
-        user,
-        LoginCredential::ContinuationToken(continuation_token, created_millis),
-    )
-    .await
+impl AccountIdentifier {
+    fn as_str(&self) -> &str {
+        match self {
+            AccountIdentifier::AppleID(apple_id) => apple_id,
+            AccountIdentifier::AltDSID(alt_dsid) => alt_dsid.as_ref(),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
-enum LoginCredential<'lt> {
+pub enum LoginCredential<'lt> {
     Password(&'lt str),
-    ContinuationToken(&'lt ContinuationToken, Option<u64>),
+    /// A previously issued token instead of a password, with when it was received (`ckcts`,
+    /// epoch milliseconds) as macOS sends it. Use the account and device it was issued to.
+    /// The server can still require a secondary action or reject a revoked token; callers
+    /// decide whether to fall back to the password. Read the token from the returned data
+    /// again after success to pick up a replacement.
+    ContinuationToken {
+        token: &'lt ContinuationToken,
+        created_millis: Option<u64>,
+    },
 }
 
-async fn login_with_credential(
-    http_session: &AnisetteHTTPSession<'_, '_>,
-    user: &str,
+/// Authenticate `account` with a password or a continuation token. With a `piggyback`, the
+/// server may offer a piggyback (PBCK) second factor as iCloud for Windows gets it, answered
+/// by `AuthOutcome::NativeSecondaryActionRequired`. Requests to repair the session come back
+/// as outcomes; `authenticate` handles them.
+pub async fn login(
+    http_session: &AnisetteHTTPSession<'_>,
+    account: &AccountIdentifier,
     credential: LoginCredential<'_>,
+    piggyback: Option<&Piggyback>,
 ) -> AuthResult {
-    let gs_service_url = http_session
-        .url_bag()
-        .get("gsService")
-        .and_then(Value::as_string)
-        .ok_or(AuthError::InvalidURLBag)?;
+    let user = account.as_str();
+    let gs_service_url = http_session.url_bag().url("gsService")?;
 
     let cpd = {
-        let mut cpd = build_client_provided_data(http_session)?;
+        let mut cpd = match piggyback {
+            Some(piggyback) => build_client_provided_data_with_piggyback(http_session, piggyback)?,
+            None => build_client_provided_data(http_session)?,
+        };
 
         match credential {
-            LoginCredential::ContinuationToken(_, created_millis) => {
+            LoginCredential::ContinuationToken { created_millis, .. } => {
                 cpd.insert("ckauth".into(), true.into());
                 if let Some(created_millis) = created_millis {
                     cpd.insert("ckcts".into(), created_millis.into());
@@ -337,8 +256,8 @@ async fn login_with_credential(
 
     // TODO: implement s4k, if some day someone needs that.
     let srp_client = srp::Client::<G2048, Sha256>::new_with_options(false);
-    let a: [u8; 256] = rand::random();
-    let a_pub = srp_client.compute_public_ephemeral(&a);
+    let a: Zeroizing<[u8; 256]> = Zeroizing::new(rand::random());
+    let a_pub = srp_client.compute_public_ephemeral(&a[..]);
 
     let request_plist = dict! {
         "Header": dict!{
@@ -412,26 +331,27 @@ async fn login_with_credential(
 
     let secret = match credential {
         LoginCredential::Password(password) => password,
-        LoginCredential::ContinuationToken(ck, _) => ck.0.as_str(),
+        LoginCredential::ContinuationToken { token, .. } => token.0.as_str(),
     }
     .as_bytes();
 
-    let hashed_password: Vec<u8> = match selected_protocol {
+    let hashed_password: Zeroizing<Vec<u8>> = Zeroizing::new(match selected_protocol {
         // SRP with a 2048/4096-bit long A.
         "s2k" | "s4k" => Sha256::digest(secret).to_vec(),
         // SRP with a 2048-bit long A + fo?
         "s2k_fo" => hex::encode(Sha256::digest(secret)).into_bytes(),
         protocol => return Err(AuthError::UnknownProtocol(protocol.to_string())),
-    };
+    });
 
     let processed_password = {
-        let mut buf = [0u8; 32];
-        pbkdf2::pbkdf2::<Hmac<Sha256>>(&hashed_password, salt, iteration_count as u32, &mut buf)
+        let mut buf = Zeroizing::new([0u8; 32]);
+        pbkdf2::pbkdf2::<Hmac<Sha256>>(&hashed_password, salt, iteration_count as u32, &mut *buf)
             .expect("the length is wrong??");
         buf
     };
 
-    let verifier = srp_client.process_reply(&a, user.as_bytes(), &processed_password, salt, b)?;
+    let verifier =
+        srp_client.process_reply(&a[..], user.as_bytes(), &processed_password[..], salt, b)?;
 
     let request_plist = dict! {
         "Header": dict!{
@@ -476,8 +396,6 @@ async fn login_with_credential(
         .and_then(Value::as_dictionary)
         .ok_or_else(|| AuthError::Structure(response_plist.clone()))?;
 
-    // println!("Response: {response_dict:?}");
-
     let status = response_dict
         .get("Status")
         .and_then(Value::as_dictionary)
@@ -509,18 +427,21 @@ async fn login_with_credential(
         StatusCode::Success => server_provided_data
             .map(AuthOutcome::Success)
             .ok_or_else(|| AuthError::Structure(response_plist)),
-        StatusCode::SecondaryActionRequired => {
-            let action_url = status
-                .get("au")
-                .and_then(Value::as_string)
-                .map(String::from)
-                .ok_or_else(|| AuthError::Structure(response_plist))?;
-
-            Ok(AuthOutcome::SecondaryActionRequired(
+        // `au` is in the status, not in the server provided data. Without it, the client has to
+        // drive the secondary action itself.
+        StatusCode::SecondaryActionRequired => match (
+            status.get("au").and_then(Value::as_string),
+            server_provided_data,
+        ) {
+            (Some(action), data) => Ok(AuthOutcome::SecondaryActionRequired {
+                data,
+                action: action.to_string(),
+            }),
+            (None, Some(server_provided_data)) => Ok(AuthOutcome::NativeSecondaryActionRequired(
                 server_provided_data,
-                action_url,
-            ))
-        }
+            )),
+            (None, None) => Err(AuthError::Structure(response_plist)),
+        },
         StatusCode::AnisetteReprovisionRequired => Ok(AuthOutcome::AnisetteReprovisionRequired),
         StatusCode::AnisetteResyncRequired => {
             let sim = status
@@ -540,7 +461,7 @@ async fn login_with_credential(
                 .and_then(Value::as_string)
                 .ok_or_else(|| AuthError::Structure(response_plist.clone()))?;
 
-            Ok(AuthOutcome::UrlSwitchingRequired(
+            Ok(AuthOutcome::URLSwitchingRequired(
                 url_switching_data.to_string(),
             ))
         }
@@ -627,5 +548,82 @@ mod continuation_token_tests {
             ContinuationToken::from_response_headers(&headers(&BASE64_STANDARD.encode(":5")))
                 .is_err()
         );
+    }
+}
+
+#[cfg(test)]
+mod client_provided_data_tests {
+    use super::*;
+    use crate::bundle_information::AKD_BUNDLE_INFORMATION;
+    use crate::device::{Device, Locale};
+    use crate::http_session::{BasicHTTPSession, HTTPSession};
+    use crate::url_bag::URLBagV1;
+    use adi::proxy::{ADIAccount, ADIProvisioningSession, ADIProxy};
+
+    struct FixedADI;
+
+    impl ADIProxy for FixedADI {
+        fn is_machine_provisioned(&self, _: i64) -> ADIResult<bool> {
+            Ok(true)
+        }
+        fn get_all_provisioned_accounts(&self) -> ADIResult<Vec<ADIAccount>> {
+            Err(ADIError::InvalidParameters)
+        }
+        fn start_provisioning(
+            &self,
+            _: i64,
+            _: &[u8],
+        ) -> ADIResult<(Vec<u8>, ADIProvisioningSession<'_>)> {
+            Err(ADIError::InvalidParameters)
+        }
+        fn end_provisioning(&self, _: ADIProvisioningSession, _: &[u8], _: &[u8]) -> ADIResult<()> {
+            Err(ADIError::InvalidParameters)
+        }
+        fn destroy_provisioning_session(&self, _: ADIProvisioningSession) -> ADIResult<()> {
+            Err(ADIError::InvalidParameters)
+        }
+        fn set_idms_routing(&self, _: i64, _: u64) -> ADIResult<()> {
+            Err(ADIError::InvalidParameters)
+        }
+        fn get_idms_routing(&self, _: i64) -> ADIResult<u64> {
+            Ok(7)
+        }
+        fn synchronize(&self, _: i64, _: &[u8]) -> ADIResult<(Vec<u8>, Vec<u8>)> {
+            Err(ADIError::InvalidParameters)
+        }
+        fn erase_provisioning(&self, _: i64) -> ADIResult<()> {
+            Err(ADIError::InvalidParameters)
+        }
+        fn request_otp(&self, _: i64) -> ADIResult<(Vec<u8>, Vec<u8>)> {
+            Ok((vec![1], vec![2]))
+        }
+    }
+
+    #[test]
+    fn the_cpd_uses_the_locale_of_the_device() {
+        let device = Device {
+            uuid: "UUID-1".to_string(),
+            locale: Locale {
+                language: "fr_FR".to_string(),
+                time_zone: "Europe/Paris".to_string(),
+            },
+            ..Default::default()
+        };
+        let basic_http_session =
+            BasicHTTPSession::new(reqwest::Client::builder(), device, AKD_BUNDLE_INFORMATION)
+                .unwrap();
+        let session = AnisetteHTTPSession::new(
+            HTTPSession::new(basic_http_session, URLBagV1::default().into()),
+            &FixedADI,
+        );
+
+        let cpd = build_client_provided_data(&session).unwrap();
+
+        let text = |key: &str| cpd.get(key).and_then(Value::as_string);
+        assert_eq!(text("X-Apple-Locale"), Some("fr_FR"));
+        assert_eq!(text("loc"), Some("fr_FR"));
+        assert_eq!(text("X-Apple-I-TimeZone"), Some("Europe/Paris"));
+        assert_eq!(text("X-Mme-Device-Id"), Some("UUID-1"));
+        assert_eq!(text("capp"), Some("akd"));
     }
 }

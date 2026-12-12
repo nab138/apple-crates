@@ -5,23 +5,24 @@ use grandslam::bundle_information::BundleInformation;
 use grandslam::device::Device;
 use grandslam::http_session::{
     AnisetteHTTPSession, AppleError, BasicHTTPSession, HTTPSession, HTTPSessionCreationError,
-    URLBag, URLBagError,
 };
+use grandslam::url_bag::{URLBagError, URLBagV1};
 use plist::{Dictionary, Value};
 use plist_macros::dict;
 use reqwest::Method;
 use thiserror::Error;
 use uuid::Uuid;
 
-pub async fn http_session<'lt>(
+pub async fn http_session(
     device: Device,
-    client_bundle_info: BundleInformation<'lt>,
-) -> Result<HTTPSession<'lt>, HTTPSessionCreationError> {
-    let http_session = BasicHTTPSession::new(device, client_bundle_info, None)?;
+    client_bundle_info: BundleInformation,
+) -> Result<HTTPSession, HTTPSessionCreationError> {
+    let basic_http_session =
+        BasicHTTPSession::new(reqwest::Client::builder(), device, client_bundle_info)?;
 
     // https://init.itunes.apple.com/WebObjects/MZInit.woa/wa/initiateSession
-    let url_bag_response = http_session
-        .request_builder(Method::GET, "https://init.itunes.apple.com/bag.xml")
+    let url_bag_response = basic_http_session
+        .basic_request_builder(Method::GET, "https://init.itunes.apple.com/bag.xml")
         .query(&[("ix", "6")])
         .header("Content-Type", "application/x-apple-plist")
         .send()
@@ -30,25 +31,23 @@ pub async fn http_session<'lt>(
         .bytes()
         .await?;
 
-    let url_bag = parse_url_bag_response(&url_bag_response)
-        .map_err(|_| HTTPSessionCreationError::InvalidURLBagResponseStructure)?;
+    let url_bag = parse_url_bag_response(&url_bag_response)?;
 
-    HTTPSession::new(http_session, url_bag)
+    Ok(HTTPSession::new(basic_http_session, url_bag.into()))
 }
 
-pub fn parse_url_bag_response(url_bag_response: &[u8]) -> Result<URLBag, URLBagError> {
-    plist::from_bytes(url_bag_response).map_err(|_| URLBagError::Parsing)
+/// The store's bag has no `urls` dictionary: its keys sit at the top level, so it is read as the
+/// `urls` of a format 1 bag.
+pub fn parse_url_bag_response(url_bag_response: &[u8]) -> Result<URLBagV1, URLBagError> {
+    let urls: Dictionary = plist::from_bytes(url_bag_response)?;
+    Ok(URLBagV1::new(urls, Dictionary::new(), Dictionary::new()))
 }
 
-pub async fn setup_sap(http_session: &HTTPSession<'_>) -> Result<(), AuthError> {
-    let sign_sap_setup_url = http_session
-        .url_bag()
-        .get("sign-sap-setup")
-        .and_then(Value::as_string)
-        .ok_or(AuthError::InvalidURLBag)?;
+pub async fn setup_sap(http_session: &HTTPSession) -> Result<(), AuthError> {
+    let sign_sap_setup_url = http_session.url_bag.url("sign-sap-setup")?;
 
     let sap_certificate_response = http_session
-        .request_builder(Method::GET, sign_sap_setup_url)
+        .http_request_builder(Method::GET, sign_sap_setup_url)
         .send()
         .await?
         .error_for_status()?
@@ -75,27 +74,23 @@ pub enum AuthError {
     Anisette(#[from] ADIError),
     #[error("Network error: {0}")]
     Network(#[from] reqwest::Error),
-    #[error("Cannot find the endpoint in the URL bag")]
-    InvalidURLBag,
+    #[error("Cannot find the endpoint in the URL bag: {0}")]
+    URLBag(#[from] URLBagError),
     #[error("Cannot parse HTTP response")]
     Parsing,
 }
 
 /// Log in to the iTunes Store. The password can be a PET, and attempts are counted from 1.
 pub async fn login(
-    http_session: &AnisetteHTTPSession<'_, '_>,
+    http_session: &AnisetteHTTPSession<'_>,
     apple_id: &str,
     password: &str,
     attempt: i32,
 ) -> Result<(), AuthError> {
-    let authenticate_url = http_session
-        .url_bag()
-        .get("authenticateAccount")
-        .and_then(Value::as_string)
-        .ok_or(AuthError::InvalidURLBag)?;
+    let authenticate_url = http_session.url_bag().url("authenticateAccount")?;
 
     let accounts: Vec<Value> = http_session
-        .adi_proxy()
+        .adi_proxy
         .get_all_provisioned_accounts()?
         .iter()
         .map(|account| {

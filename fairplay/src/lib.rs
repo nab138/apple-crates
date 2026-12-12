@@ -145,6 +145,3 @@ impl Decryptor {
         Ok(count)
     }
 }
-
-/// Existing marker retained for compatibility with the original crate stub.
-pub trait FairPlayProxy {}

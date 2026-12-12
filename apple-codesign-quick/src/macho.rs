@@ -1,26 +1,18 @@
 use crate::error::{CodeSignError, Result};
 use crate::file_bytes::read_file_bytes;
 use crate::signature::{
-    CSMAGIC_EMBEDDED_ENTITLEMENTS, CSSLOT_ENTITLEMENTS, CmsSigner, CodeDirectoryParams,
-    ExecutableSegment, SignatureBlobs, encode_embedded_signature, entitlement_exec_flags,
+    CSMAGIC_EMBEDDED_ENTITLEMENTS, CSSLOT_ENTITLEMENTS, CmsSigner, EMPTY_REQUIREMENTS_BLOB,
     parse_superblob,
 };
+use crate::signer::{SigningInputs, sign_file, sign_parsed};
 use byteorder::{BigEndian, ByteOrder};
+use macho::{Header, MachO};
 use plist::Dictionary;
-use rayon::prelude::*;
-use std::borrow::Cow;
-use std::fs;
 use std::path::Path;
-use thin::{MachOHeader, ThinMachO};
-
-mod fat;
-mod thin;
 
 pub const DEFAULT_CMS_BLOB_RESERVATION: usize = 16 * 1024;
 
-// Our CMS blob keeps its size between attempts, but a custom CmsSigner may not.
-const MAX_SIGNING_ATTEMPTS: usize = 8;
-
+#[deprecated(note = "Use MachOSigner, whose team comes from its SigningIdentity")]
 #[derive(Clone)]
 pub struct MachOSigningConfig<'a> {
     pub identifier: &'a str,
@@ -32,6 +24,7 @@ pub struct MachOSigningConfig<'a> {
     pub cms_blob_reservation: usize,
 }
 
+#[allow(deprecated)]
 impl<'a> MachOSigningConfig<'a> {
     pub fn new(
         identifier: &'a str,
@@ -49,24 +42,39 @@ impl<'a> MachOSigningConfig<'a> {
             cms_blob_reservation: DEFAULT_CMS_BLOB_RESERVATION,
         }
     }
+
+    /// The team is always written, even for an ad-hoc signature, as this API always did.
+    pub(crate) fn inputs(&self) -> SigningInputs<'a> {
+        SigningInputs {
+            identifier: self.identifier,
+            team_id: Some(self.team_id),
+            entitlements: self.entitlements,
+            requirements: &EMPTY_REQUIREMENTS_BLOB,
+            info_plist: self.info_plist,
+            code_resources: self.code_resources,
+            cms_signer: self.cms_signer,
+            cms_blob_reservation: self.cms_blob_reservation,
+        }
+    }
 }
 
+#[deprecated(note = "Use MachO::parse and MachOSigner::sign")]
+#[allow(deprecated)]
 pub fn sign_macho_file(path: &Path, config: &MachOSigningConfig<'_>) -> Result<()> {
-    // The file stays mapped only until it's signed in memory, it can't be while we rewrite it.
-    let signed = {
-        let data = read_file_bytes(path)?;
-        sign_macho(path, Cow::Borrowed(data.as_slice()), config)?
-    };
-    fs::write(path, signed).map_err(CodeSignError::io(path))
+    sign_file(path, &config.inputs())
 }
 
 /// Sign a Mach-O in memory; `path` only names it in errors.
+#[deprecated(note = "Use MachO::parse and MachOSigner::sign")]
+#[allow(deprecated)]
 pub fn sign_macho_data(
     path: &Path,
     data: &[u8],
     config: &MachOSigningConfig<'_>,
 ) -> Result<Vec<u8>> {
-    sign_macho(path, Cow::Borrowed(data), config)
+    let mut macho = MachO::parse(data).map_err(CodeSignError::from_macho(path))?;
+    sign_parsed(path, &mut macho, &config.inputs())?;
+    macho.into_bytes().map_err(CodeSignError::from_macho(path))
 }
 
 /// Read the XML entitlements of a Mach-O's code signature: its arm64 slice's, else the first ones found.
@@ -77,26 +85,36 @@ pub fn read_macho_entitlements(path: &Path) -> Result<Option<Dictionary>> {
 
 /// Like `read_macho_entitlements`, for a Mach-O in memory; `path` only names it in errors.
 pub fn parse_macho_entitlements(path: &Path, data: &[u8]) -> Result<Option<Dictionary>> {
-    let slices = match fat::parse_fat_arches(path, data)? {
-        Some(mut arches) => {
+    find_macho_entitlements_xml(path, data)?
+        .map(plist::from_bytes)
+        .transpose()
+        .map_err(CodeSignError::from)
+}
+
+/// The XML entitlements blob of a Mach-O's code signature, unparsed, picked as
+/// `read_macho_entitlements` does. For callers that check untrusted XML before parsing it.
+pub fn find_macho_entitlements_xml<'d>(path: &Path, data: &'d [u8]) -> Result<Option<&'d [u8]>> {
+    let slices = match macho::parse_fat(data).map_err(CodeSignError::from_macho(path))? {
+        Some(mut fat) => {
             // iOS runs the arm64 slice, so its entitlements are the ones that matter.
-            arches.sort_by_key(|arch| !arch.is_arm64());
-            arches.iter().map(|arch| &data[arch.range()]).collect()
+            fat.arches.sort_by_key(|arch| !arch.is_arm64());
+            fat.arches.iter().map(|arch| &data[arch.range()]).collect()
         }
         None => vec![data],
     };
 
     slices
         .into_iter()
-        .map(|slice| parse_thin_entitlements(path, slice))
+        .map(|slice| find_thin_entitlements_xml(path, slice))
         .find_map(Result::transpose)
         .transpose()
 }
 
-fn parse_thin_entitlements(path: &Path, data: &[u8]) -> Result<Option<Dictionary>> {
+fn find_thin_entitlements_xml<'d>(path: &Path, data: &'d [u8]) -> Result<Option<&'d [u8]>> {
     let malformed = || CodeSignError::macho(path, "the code signature is malformed");
-    let blobs = MachOHeader::parse(path, data)?
-        .code_signature(path, data)?
+    let blobs = Header::parse(data)
+        .and_then(|header| header.code_signature(data))
+        .map_err(CodeSignError::from_macho(path))?
         .map(|superblob| parse_superblob(superblob).ok_or_else(malformed))
         .transpose()?;
 
@@ -106,121 +124,24 @@ fn parse_thin_entitlements(path: &Path, data: &[u8]) -> Result<Option<Dictionary
         .find(|(slot, _)| *slot == CSSLOT_ENTITLEMENTS)
         .map(|(_, blob)| match blob.split_at_checked(8) {
             Some((header, xml)) if BigEndian::read_u32(header) == CSMAGIC_EMBEDDED_ENTITLEMENTS => {
-                Ok(plist::from_bytes(xml)?)
+                Ok(xml)
             }
             _ => Err(malformed()),
         })
         .transpose()
 }
 
-fn sign_macho(
-    path: &Path,
-    data: Cow<'_, [u8]>,
-    config: &MachOSigningConfig<'_>,
-) -> Result<Vec<u8>> {
-    match fat::parse_fat_arches(path, &data)? {
-        Some(arches) => {
-            let slices: Result<Vec<_>> = arches
-                .par_iter()
-                .map(|arch| sign_thin(path, data[arch.range()].to_vec(), config))
-                .collect();
-            fat::build_fat(path, &arches, &slices?)
-        }
-        None => sign_thin(path, data.into_owned(), config),
-    }
-}
-
-fn sign_thin(path: &Path, data: Vec<u8>, config: &MachOSigningConfig<'_>) -> Result<Vec<u8>> {
-    let mut macho = ThinMachO::parse(path, data)?;
-    let is_executable = macho.header.is_executable();
-    let blobs = SignatureBlobs::new(config.entitlements, is_executable)?;
-    let (text_offset, text_size) = macho.header.text_segment;
-    let executable_segment = ExecutableSegment {
-        base: text_offset,
-        limit: text_size,
-        flags: entitlement_exec_flags(config.entitlements, is_executable),
-    };
-
-    // The reservation is decided before signing, since the signature's size is part of the signed header.
-    let mut cms_blob_reservation = config.cms_blob_reservation;
-    for _ in 0..MAX_SIGNING_ATTEMPTS {
-        let superblob_len = blobs.superblob_len(
-            config.identifier,
-            config.team_id,
-            macho.code_signature_offset()?,
-            config.cms_signer.map(|_| cms_blob_reservation),
-        );
-        let code_limit = macho.reserve_code_signature(superblob_len)?;
-
-        let params = CodeDirectoryParams {
-            identifier: config.identifier,
-            team_id: config.team_id,
-            macho_data: &macho.data,
-            code_limit,
-            executable_segment,
-            is_executable,
-            requirements_blob: &blobs.requirements,
-            entitlements_blob: &blobs.entitlements,
-            der_entitlements_blob: blobs.der_entitlements.as_deref(),
-            info_plist: config.info_plist,
-            code_resources: config.code_resources,
-        };
-        match encode_embedded_signature(&params, config.cms_signer, cms_blob_reservation) {
-            Ok(signature) => {
-                macho.write_code_signature(&signature)?;
-                return Ok(macho.data);
-            }
-            Err(CodeSignError::SignatureTooLarge { actual, .. }) => {
-                cms_blob_reservation = next_reservation(cms_blob_reservation, actual);
-            }
-            Err(error) => return Err(error),
-        }
-    }
-
-    Err(CodeSignError::macho(
-        path,
-        "the CMS signature did not fit after repeated reservation growth",
-    ))
-}
-
-fn next_reservation(current: usize, actual: usize) -> usize {
-    let doubled = current.saturating_mul(2).max(DEFAULT_CMS_BLOB_RESERVATION);
-    align_to(doubled.max(actual), 4096)
-}
-
-fn ensure_len(path: &Path, data: &[u8], required: usize, what: &str) -> Result<()> {
-    if data.len() < required {
-        return Err(CodeSignError::macho(
-            path,
-            format!(
-                "{what} requires {required} bytes, there are only {}",
-                data.len()
-            ),
-        ));
-    }
-    Ok(())
-}
-
-fn checked_add(path: &Path, left: usize, right: usize, what: &str) -> Result<usize> {
-    left.checked_add(right)
-        .ok_or_else(|| CodeSignError::macho(path, format!("{what} offset overflow")))
-}
-
-fn align_to(value: usize, alignment: usize) -> usize {
-    debug_assert!(alignment.is_power_of_two());
-    (value + alignment - 1) & !(alignment - 1)
-}
-
 #[cfg(test)]
+#[allow(deprecated)]
 pub(crate) mod tests {
     use super::*;
     use crate::signature::{CSMAGIC_EMBEDDED_SIGNATURE, CmsSigningRequest};
     use byteorder::LittleEndian;
-    use plist::Value;
-    use thin::{
-        CODE_SIGNATURE_ALIGNMENT, LC_CODE_SIGNATURE, LC_SEGMENT_64, LINKEDIT_DATA_COMMAND_LEN,
-        MH_EXECUTE, MH_MAGIC_64, SEGMENT_PAGE_SIZE,
+    use macho::{
+        CODE_SIGNATURE_ALIGNMENT, FAT_MAGIC, LC_CODE_SIGNATURE, LC_SEGMENT_64,
+        LINKEDIT_DATA_COMMAND_LEN, MH_EXECUTE, MH_MAGIC_64, SEGMENT_PAGE_SIZE,
     };
+    use plist::Value;
 
     const CPU_TYPE_ARM64: i32 = 0x0100_000c;
     const CPU_TYPE_ARMV7: i32 = 0xc;
@@ -327,7 +248,7 @@ pub(crate) mod tests {
 
     fn fat(slices: &[(i32, &[u8])]) -> Vec<u8> {
         let mut data = vec![0; 0x4000];
-        BigEndian::write_u32(&mut data[0..], fat::FAT_MAGIC);
+        BigEndian::write_u32(&mut data[0..], FAT_MAGIC);
         BigEndian::write_u32(&mut data[4..], slices.len() as u32);
         for (index, (cpu_type, slice)) in slices.iter().enumerate() {
             let record = 8 + index * 20;

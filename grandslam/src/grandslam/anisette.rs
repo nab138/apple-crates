@@ -1,6 +1,7 @@
 use crate::http_session::{AnisetteHTTPSession, AppleError, parse_status};
 use crate::plist_request::dict_to_body;
-use adi::proxy::ADIError;
+use crate::url_bag::URLBagError;
+use adi::proxy::{ADIError, GRANDSLAM_DS_ID};
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
 use plist::{Dictionary, Value};
@@ -15,7 +16,7 @@ pub enum ProvisioningError {
     #[error("Provisioning failed: {0:?}")]
     AppleError(AppleError),
     #[error("Endpoint not found in the URL bag: {0}")]
-    URLNotFound(String),
+    URLBag(#[from] URLBagError),
     #[error("The first provisioning request errored: {0}")]
     StartProvisioningRequest(reqwest::Error),
     #[error("The first provisioning request could not be parsed: {0}")]
@@ -30,27 +31,14 @@ pub enum ProvisioningError {
     FinishProvisioningRequestStructure(Dictionary),
 }
 
-pub const GRANDSLAM_DSID: i64 = -2;
+pub async fn provision(http_session: &AnisetteHTTPSession<'_>) -> Result<(), ProvisioningError> {
+    let adi_proxy = http_session.adi_proxy;
 
-pub async fn provision(
-    http_session: &AnisetteHTTPSession<'_, '_>,
-) -> Result<(), ProvisioningError> {
-    let adi_proxy = http_session.adi_proxy();
-
-    let mid_start_provisioning_url = http_session
-        .url_bag()
-        .get("midStartProvisioning")
-        .and_then(Value::as_string)
-        .ok_or_else(|| ProvisioningError::URLNotFound("midStartProvisioning".to_string()))?;
-
-    let mid_finish_provisioning_url = http_session
-        .url_bag()
-        .get("midFinishProvisioning")
-        .and_then(Value::as_string)
-        .ok_or_else(|| ProvisioningError::URLNotFound("midFinishProvisioning".to_string()))?;
+    let mid_start_provisioning_url = http_session.url_bag().url("midStartProvisioning")?;
+    let mid_finish_provisioning_url = http_session.url_bag().url("midFinishProvisioning")?;
 
     let start_provisioning_response = http_session
-        .simple_request_builder(Method::GET, mid_start_provisioning_url)
+        .http_request_builder(Method::GET, mid_start_provisioning_url)
         .send()
         .await
         .map_err(ProvisioningError::StartProvisioningRequest)?
@@ -72,7 +60,7 @@ pub async fn provision(
         })?;
 
     let (cpim, session) = adi_proxy
-        .start_provisioning(GRANDSLAM_DSID, &spim)
+        .start_provisioning(GRANDSLAM_DS_ID, &spim)
         .map_err(ProvisioningError::ADIError)?;
 
     // Soon try blocks will come to Rust :,)
@@ -84,7 +72,7 @@ pub async fn provision(
         };
 
         let finish_provisioning_response = http_session
-            .simple_request_builder(Method::POST, mid_finish_provisioning_url)
+            .http_request_builder(Method::POST, mid_finish_provisioning_url)
             .body(dict_to_body(finish_provisioning_request))
             .header("Content-Type", "application/x-www-form-urlencoded")
             .send()
@@ -155,7 +143,7 @@ pub async fn provision(
                 .map_err(ProvisioningError::ADIError)?;
 
             adi_proxy
-                .set_idms_routing(GRANDSLAM_DSID, routing_info)
+                .set_idms_routing(GRANDSLAM_DS_ID, routing_info)
                 .map_err(ProvisioningError::ADIError)
         }
         Err(e) => {
@@ -180,23 +168,19 @@ pub enum SyncError {
     Parsing(#[from] plist::Error),
     #[error("Invalid synchronization response: {0:?}")]
     ResponseStructure(Dictionary),
-    #[error("Endpoint not found in the URL bag: midSyncMachine")]
-    URLNotFound,
+    #[error("Endpoint not found in the URL bag: {0}")]
+    URLBag(#[from] URLBagError),
 }
 
 pub async fn sync_machine(
-    http_session: &AnisetteHTTPSession<'_, '_>,
+    http_session: &AnisetteHTTPSession<'_>,
     sim: &[u8],
 ) -> Result<(), SyncError> {
-    let adi_proxy = http_session.adi_proxy();
+    let adi_proxy = http_session.adi_proxy;
 
-    let mid_sync_machine_url = http_session
-        .url_bag()
-        .get("midSyncMachine")
-        .and_then(Value::as_string)
-        .ok_or(SyncError::URLNotFound)?;
+    let mid_sync_machine_url = http_session.url_bag().url("midSyncMachine")?;
 
-    let (mid, srm) = adi_proxy.synchronize(GRANDSLAM_DSID, sim)?;
+    let (mid, srm) = adi_proxy.synchronize(GRANDSLAM_DS_ID, sim)?;
 
     let sync_machine_request = dict! {
         "Header": Dictionary::new(),
@@ -207,7 +191,7 @@ pub async fn sync_machine(
     };
 
     let sync_machine_response = http_session
-        .simple_request_builder(Method::POST, mid_sync_machine_url)
+        .http_request_builder(Method::POST, mid_sync_machine_url)
         .body(dict_to_body(sync_machine_request))
         .header("Content-Type", "text/x-xml-plist")
         .send()
@@ -242,7 +226,7 @@ pub async fn sync_machine(
             .or_else(|| routing_info.as_string()?.parse().ok())
             .ok_or_else(|| SyncError::ResponseStructure(sync_machine_response_plist.clone()))?;
 
-        adi_proxy.set_idms_routing(GRANDSLAM_DSID, routing_info)?;
+        adi_proxy.set_idms_routing(GRANDSLAM_DS_ID, routing_info)?;
     }
 
     Ok(())

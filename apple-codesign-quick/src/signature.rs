@@ -91,6 +91,11 @@ pub struct CmsSigningRequest<'a> {
 /// Signs the CodeDirectories of an embedded signature; the first one is the primary.
 pub trait CmsSigner: Sync {
     fn sign(&self, request: CmsSigningRequest<'_>) -> Result<Vec<u8>>;
+
+    /// The team of the signing certificate, which `SigningIdentity::certificate` needs.
+    fn team_id(&self) -> Option<&str> {
+        None
+    }
 }
 
 #[derive(Debug)]
@@ -108,8 +113,12 @@ pub struct CodeDirectoryParams<'a> {
     pub code_resources: Option<&'a [u8]>,
 }
 
+/// A requirements blob with no requirement: its magic, its 12-byte length and a count of 0.
+pub(crate) const EMPTY_REQUIREMENTS_BLOB: [u8; 12] =
+    [0xfa, 0xde, 0x0c, 0x01, 0, 0, 0, 12, 0, 0, 0, 0];
+
 pub fn empty_requirements_blob() -> Vec<u8> {
-    blob(CSMAGIC_REQUIREMENTS, &0u32.to_be_bytes())
+    EMPTY_REQUIREMENTS_BLOB.to_vec()
 }
 
 pub fn entitlements_blob(xml: &[u8]) -> Vec<u8> {
@@ -131,9 +140,13 @@ pub(crate) struct SignatureBlobs {
 }
 
 impl SignatureBlobs {
-    pub(crate) fn new(entitlements: &Dictionary, is_executable: bool) -> Result<Self> {
+    pub(crate) fn new(
+        entitlements: &Dictionary,
+        requirements: &[u8],
+        is_executable: bool,
+    ) -> Result<Self> {
         Ok(SignatureBlobs {
-            requirements: empty_requirements_blob(),
+            requirements: requirements.to_vec(),
             entitlements: entitlements_blob(&entitlements_xml(entitlements)?),
             // Only main executables carry the DER form, as codesign does.
             der_entitlements: is_executable
@@ -147,7 +160,7 @@ impl SignatureBlobs {
     pub(crate) fn superblob_len(
         &self,
         identifier: &str,
-        team_id: &str,
+        team_id: Option<&str>,
         code_limit: usize,
         cms_blob_reservation: Option<usize>,
     ) -> usize {
@@ -183,6 +196,22 @@ pub fn encode_embedded_signature(
     cms_signer: Option<&dyn CmsSigner>,
     cms_blob_reservation: usize,
 ) -> Result<Vec<u8>> {
+    encode_embedded_signature_with_team_id(
+        params,
+        Some(params.team_id),
+        cms_signer,
+        cms_blob_reservation,
+    )
+}
+
+/// `encode_embedded_signature` with `team_id` instead of `params.team_id`: None writes no team,
+/// as Apple does for ad-hoc signatures.
+pub(crate) fn encode_embedded_signature_with_team_id(
+    params: &CodeDirectoryParams<'_>,
+    team_id: Option<&str>,
+    cms_signer: Option<&dyn CmsSigner>,
+    cms_blob_reservation: usize,
+) -> Result<Vec<u8>> {
     if params.code_limit > params.macho_data.len() {
         return Err(CodeSignError::macho(
             Path::new("<memory>"),
@@ -197,8 +226,8 @@ pub fn encode_embedded_signature(
     let code_hashes = hash_code_pages(&params.macho_data[..params.code_limit]);
     let flags = if cms_signer.is_some() { 0 } else { CS_ADHOC };
     let (code_directory, alternate_code_directory) = rayon::join(
-        || encode_code_directory(params, HashAlgorithm::Sha1, flags, &code_hashes),
-        || encode_code_directory(params, HashAlgorithm::Sha256, flags, &code_hashes),
+        || encode_code_directory(params, team_id, HashAlgorithm::Sha1, flags, &code_hashes),
+        || encode_code_directory(params, team_id, HashAlgorithm::Sha256, flags, &code_hashes),
     );
     let (code_directory, alternate_code_directory) = (code_directory?, alternate_code_directory?);
 
@@ -254,6 +283,13 @@ pub(crate) fn parse_superblob(superblob: &[u8]) -> Option<Vec<(u32, &[u8])>> {
     if read_u32(0)? != CSMAGIC_EMBEDDED_SIGNATURE {
         return None;
     }
+    // Blobs live within the superblob's own length, which the code signature's space may exceed.
+    let superblob = superblob.get(..read_u32(4)? as usize)?;
+    let read_u32 = |offset: usize| {
+        Some(BigEndian::read_u32(
+            superblob.get(offset..offset.checked_add(4)?)?,
+        ))
+    };
 
     (0..read_u32(8)? as usize)
         .map(|index| {
@@ -281,15 +317,20 @@ impl CodeDirectoryLayout {
     fn new(
         algorithm: HashAlgorithm,
         identifier: &str,
-        team_id: &str,
+        team_id: Option<&str>,
         code_slots: usize,
         is_executable: bool,
     ) -> Self {
         let hash_len = algorithm.digest_len();
         // Executables go up to slot 7 for their DER entitlements, through the unused slot 6.
         let special_slots = if is_executable { 7 } else { 5 };
-        let team_offset = CODEDIRECTORY_HEADER_LEN + identifier.len() + 1;
-        let hash_offset = team_offset + team_id.len() + 1 + special_slots * hash_len;
+        let strings_end = CODEDIRECTORY_HEADER_LEN + identifier.len() + 1;
+        // Without a team there is no string, and teamOffset is 0.
+        let (team_offset, strings_end) = match team_id {
+            Some(team_id) => (strings_end, strings_end + team_id.len() + 1),
+            None => (0, strings_end),
+        };
+        let hash_offset = strings_end + special_slots * hash_len;
 
         CodeDirectoryLayout {
             hash_len,
@@ -320,6 +361,7 @@ fn hash_code_pages(code: &[u8]) -> Vec<CodePageHashes> {
 
 fn encode_code_directory(
     params: &CodeDirectoryParams<'_>,
+    team_id: Option<&str>,
     algorithm: HashAlgorithm,
     flags: u32,
     code_hashes: &[CodePageHashes],
@@ -327,7 +369,7 @@ fn encode_code_directory(
     let layout = CodeDirectoryLayout::new(
         algorithm,
         params.identifier,
-        params.team_id,
+        team_id,
         code_hashes.len(),
         params.is_executable,
     );
@@ -391,8 +433,10 @@ fn encode_code_directory(
 
     out.extend_from_slice(params.identifier.as_bytes());
     out.push(0);
-    out.extend_from_slice(params.team_id.as_bytes());
-    out.push(0);
+    if let Some(team_id) = team_id {
+        out.extend_from_slice(team_id.as_bytes());
+        out.push(0);
+    }
 
     for slot in special_slots {
         match slot {
@@ -513,10 +557,23 @@ mod tests {
     }
 
     #[test]
+    fn empty_requirements_blob_is_what_blob_encodes() {
+        assert_eq!(
+            empty_requirements_blob(),
+            blob(CSMAGIC_REQUIREMENTS, &0u32.to_be_bytes())
+        );
+    }
+
+    #[test]
     fn planned_superblob_len_matches_the_encoded_signature() {
         let code = vec![0xaa; 3 * CODEDIRECTORY_PAGE_SIZE + 1];
         for is_executable in [true, false] {
-            let blobs = SignatureBlobs::new(&Dictionary::new(), is_executable).unwrap();
+            let blobs = SignatureBlobs::new(
+                &Dictionary::new(),
+                &empty_requirements_blob(),
+                is_executable,
+            )
+            .unwrap();
             let params = CodeDirectoryParams {
                 identifier: "com.example.test",
                 team_id: "TEAMID",
@@ -533,7 +590,7 @@ mod tests {
 
             let signature = encode_embedded_signature(&params, None, 0).unwrap();
             assert_eq!(
-                blobs.superblob_len("com.example.test", "TEAMID", code.len(), None),
+                blobs.superblob_len("com.example.test", Some("TEAMID"), code.len(), None),
                 signature.len()
             );
         }

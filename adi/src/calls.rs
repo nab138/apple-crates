@@ -2,6 +2,35 @@ use serde::de::DeserializeOwned;
 use serde::{Serialize, Serializer};
 use std::slice;
 
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub enum EncryptionType {
+    Clear,
+    Encrypted,
+}
+
+impl From<EncryptionType> for u32 {
+    fn from(value: EncryptionType) -> Self {
+        match value {
+            EncryptionType::Clear => 1,
+            EncryptionType::Encrypted => 2,
+        }
+    }
+}
+
+impl Serialize for EncryptionType {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        u32::from(*self).serialize(serializer)
+    }
+}
+
+#[derive(Serialize, PartialEq, Debug)]
+#[repr(C)]
+pub struct ADIPayload<Message: ADIMessage> {
+    pub encryption_type: EncryptionType,
+    pub marker: u32,
+    pub payload: Message,
+}
+
 pub trait ADIMessage: Serialize {
     const MAGIC: u32;
 

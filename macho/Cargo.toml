@@ -1,0 +1,11 @@
+[package]
+name = "macho"
+license = "MPL-2.0"
+version = "0.1.0"
+description = "Parse, edit and write Mach-O files"
+edition = "2024"
+repository = "https://github.com/Dadoum/apple-crates"
+
+[dependencies]
+byteorder = "1.5"
+thiserror.workspace = true

@@ -1,0 +1,10 @@
+[package]
+name = "apfs-patch"
+license = "MPL-2.0"
+version = "0.1.0"
+description = "Resolve a file in a raw APFS container image to its physical extents and overwrite a byte range in place, without mounting"
+edition = "2024"
+repository = "https://github.com/Dadoum/apple-crates"
+
+[dependencies]
+thiserror.workspace = true

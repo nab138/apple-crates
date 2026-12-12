@@ -35,7 +35,7 @@ Also, if you enjoy my work, please consider giving me a small tip in GitHub spon
 Abstracts an ADI connection, allows communication with ADI code. You can use any ADI backend, and there are wrappers 
 for every official Apple implementation in other crates, cool for your tests.
 
-#### adid-proxy
+#### adid-xpc
 
 The ADI wrapper for `adid`, Apple's implementation of ADI on iOS/tvOS/iPadOS and macOS High Sierra and later.
 
@@ -106,6 +106,38 @@ If you are authenticated, this gets linked to your Apple Account so your other d
 Interact with Xcode legacy and more recent API, and get the Xcode download catalogs, both for personal and 
 paid developer accounts.
 
+#### cloudkit
+
+Native CloudKit protobuf client (records, zones, queries).
+
+#### pcs
+
+Protected Cloud Storage key unwrapping and field decryption (**SSPL-1.0**).
+
+#### ids
+
+Apple Identity Services device authentication and registration over `aps`.
+
+#### kcjoining
+
+Keychain-circle joining protocol primitives.
+
+#### octagon
+
+Octagon trust-circle peer identity, vouchers, Cuttlefish join, and CKKS view opening.
+
+#### ios-catalog
+
+iOS device and firmware catalog/downloader.
+
+#### transparency-log
+
+Apple Private Cloud Compute (PCC) transparency log client and proof verification.
+
+#### firmware-catalog
+
+Firmware image selection and licences across Apple catalogs, PCC transparency log, and AppleDB.
+
 ## Other good stuff 
 
 #### airdrop
@@ -137,3 +169,51 @@ A simplification of part of the code of [fairplay-decrypt](https://github.com/Et
 Allows declarative syntax for Apple property lists (plist). 
 
 Should be included in the official plist crate if you ask me.
+
+#### apple-certificates
+
+Bundled Apple Root CA certificate shared across crates.
+
+#### contacts-data
+
+vCard parsing split out of `icloud`.
+
+#### macho
+
+Mach-O parsing, editing, and writing (fat/thin, chained fixups, export trie, filesets).
+
+#### ipa
+
+IPA archive inspection, tweak injection, and signing.
+
+#### provisioning
+
+Apple developer portal provisioning, certificates, and PKCS#12 handling.
+
+#### remote-zip
+
+HTTP range-request ZIP64 reader for large remote firmware archives.
+
+#### restore
+
+iOS/virtual-device DFU, boot, ticket, and restore-tree support.
+
+#### apfs-patch
+
+APFS container/image inspection and patching.
+
+#### restore-seal-patch
+
+APFS root seal patching for restored images.
+
+#### kernel-collection
+
+Native arm64e kernel collection linker (**APSL-2.0**).
+
+#### kernelcache-unlink
+
+Kernelcache unlinking and extraction.
+
+#### kernelcache-mix
+
+Research-board kernelcache mixing built on `kernel-collection` and `kernelcache-unlink`.

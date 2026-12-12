@@ -1,0 +1,25 @@
+[package]
+name = "ids"
+license = "MPL-2.0"
+version = "0.1.0"
+edition = "2024"
+description = "Apple Identity Services (IDS) registration and messaging"
+repository = "https://github.com/Dadoum/apple-crates"
+
+[dependencies]
+adi.workspace = true
+aps.workspace = true
+grandslam.workspace = true
+flate2 = "1"
+plist.workspace = true
+plist-macros.workspace = true
+reqwest.workspace = true
+thiserror.workspace = true
+rsa = "0.9.10"
+p256 = { version = "0.13", features = ["ecdsa"] }
+der = { version = "0.7.10", features = ["alloc", "derive", "std"] }
+sha1.workspace = true
+sha2.workspace = true
+base64 = "0.22.1"
+hex = "0.4.3"
+uuid = { version = "1.19", features = ["v4"] }

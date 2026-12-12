@@ -190,10 +190,11 @@ fn contacts_only_hides_from_and_refuses_a_stranger() {
     });
     let src = tempfile::tempdir().unwrap();
     let files = [write(src.path(), "a.txt", b"a")];
-    // A sender with no Apple record fails open at /Discover (it cannot be told
-    // from a device we have never measured) and is refused at /Ask.
+    // A sender with no Apple record is not answered at /Discover, so this machine
+    // never shows in its share sheet, and it is refused at /Ask if it insists.
     let mut c = client(&rig);
-    assert!(c.discover().is_ok());
+    assert!(c.discover().is_err());
+    let mut c = client(&rig);
     c.begin_transfer().unwrap();
     assert_eq!(c.ask(&files).unwrap(), Reply::Refused);
     assert!(rig.recorder.asks.lock().unwrap().is_empty());
@@ -201,8 +202,17 @@ fn contacts_only_hides_from_and_refuses_a_stranger() {
 
 #[test]
 fn an_upload_without_an_accepted_ask_is_refused_in_contacts_only() {
+    upload_without_ask_is_refused(Visibility::Contacts);
+}
+
+#[test]
+fn an_upload_without_an_accepted_ask_is_refused_for_everyone() {
+    upload_without_ask_is_refused(Visibility::Everyone);
+}
+
+fn upload_without_ask_is_refused(visibility: Visibility) {
     let rig = rig(Recorder {
-        visibility: Visibility::Contacts,
+        visibility,
         ..Recorder::default()
     });
     let src = tempfile::tempdir().unwrap();
@@ -210,6 +220,24 @@ fn an_upload_without_an_accepted_ask_is_refused_in_contacts_only() {
     let mut c = client(&rig);
     c.begin_transfer().unwrap();
     // Straight to /Upload, as an attacker who skips the Ask would.
+    let err = c.upload(&files, |_| true);
+    assert!(matches!(err, Err(_) | Ok(false)));
+    assert!(!rig.dest.path().join("a.txt").exists());
+    assert!(rig.recorder.asks.lock().unwrap().is_empty());
+    assert!(rig.recorder.stored.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_declined_ask_does_not_open_the_upload() {
+    let rig = rig(Recorder {
+        decline: true,
+        ..Recorder::default()
+    });
+    let src = tempfile::tempdir().unwrap();
+    let files = [write(src.path(), "a.txt", b"a")];
+    let mut c = client(&rig);
+    c.begin_transfer().unwrap();
+    assert_eq!(c.ask(&files).unwrap(), Reply::Declined);
     let err = c.upload(&files, |_| true);
     assert!(matches!(err, Err(_) | Ok(false)));
     assert!(!rig.dest.path().join("a.txt").exists());
@@ -246,4 +274,53 @@ fn transfer_labels_are_safe_to_log() {
 fn the_budget_never_eats_the_reserve() {
     assert_eq!(ReceiveBudget::compute(100, 90, 20).unwrap().byte_limit, 80);
     assert!(ReceiveBudget::compute(10, 90, 20).is_err());
+}
+
+#[test]
+fn only_link_local_peers_on_the_interface_are_served() {
+    let lo = crate::net::scope_id("lo").unwrap();
+    let link_local = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1);
+    let on = |addr: Ipv6Addr, scope: u32| {
+        SocketAddr::V6(std::net::SocketAddrV6::new(addr, 49152, 0, scope))
+    };
+    assert!(arrived_on(&on(link_local, lo), "lo"));
+    // The same address on another link, or with no link at all.
+    assert!(!arrived_on(&on(link_local, lo + 1), "lo"));
+    assert!(!arrived_on(&on(link_local, 0), "lo"));
+    // Routable, loopback and IPv4 peers (mapped or not) are not on the link.
+    assert!(!arrived_on(&on("2001:db8::1".parse().unwrap(), lo), "lo"));
+    assert!(!arrived_on(&on(Ipv6Addr::LOCALHOST, lo), "lo"));
+    assert!(!arrived_on(
+        &on("::ffff:192.0.2.1".parse().unwrap(), lo),
+        "lo"
+    ));
+    assert!(!arrived_on(&"192.0.2.1:49152".parse().unwrap(), "lo"));
+    // An interface that does not exist serves nobody.
+    assert!(!arrived_on(&on(link_local, lo), "no-such-iface0"));
+}
+
+#[test]
+fn a_receiver_bound_to_an_interface_drops_other_connections() {
+    let dest = tempfile::tempdir().unwrap();
+    let (receiver_id, sender_id) = identities();
+    let tls = server_config(
+        receiver_id,
+        ClientAuth::Request {
+            hint_subjects: vec![],
+        },
+    )
+    .unwrap();
+    let mut settings = Settings::new(dest.path());
+    settings.min_free_bytes = 0;
+    // Loopback peers are not link-local, so they stand for "another network".
+    settings.interface = Some("lo".into());
+    let recorder = Arc::new(Recorder::default());
+    let receiver = Arc::new(Receiver::new(settings, tls, recorder.clone()));
+    let listener = TcpListener::bind(SocketAddr::from((Ipv6Addr::LOCALHOST, 0))).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || receiver.serve(listener));
+    let sender = Sender::new(sender_id, "Test Sender", "Mac1,1", "aabbccddeeff", "lo").unwrap();
+    let mut c = Client::new(sender, Endpoint::resolve("::1", port, "lo").unwrap());
+    assert!(c.discover().is_err());
+    assert!(recorder.asks.lock().unwrap().is_empty());
 }

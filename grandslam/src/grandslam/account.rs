@@ -1,7 +1,10 @@
 use super::app::{AppToken, RawToken, Token, TokenBag};
+use crate::bundle_information::BundleInformation;
+use crate::device::Device;
 use crate::grandslam::{ContinuationToken, build_client_provided_data};
 use crate::http_session::{AnisetteHTTPSession, AppleError, parse_status};
 use crate::plist_request::dict_to_body;
+use crate::url_bag::{URLBag, URLBagError};
 use adi::proxy::{ADIError, ADIResult};
 use aes::Aes256;
 use aes::cipher::consts::U16;
@@ -21,46 +24,52 @@ use thiserror::Error;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
-pub struct AltDsid(pub(super) String);
+pub struct AltDSID(pub(super) String);
 
-impl AltDsid {
+impl AltDSID {
     /// Read the account identifier without requiring any tokens.
     pub fn from_response_headers(
         headers: &HeaderMap,
-    ) -> Result<Option<AltDsid>, ResponseTokenError> {
-        Ok(header_text(headers, "x-apple-alternate-id")?.map(AltDsid))
+    ) -> Result<Option<AltDSID>, ResponseTokenError> {
+        Ok(header_text(headers, "x-apple-alternate-id")?.map(AltDSID))
     }
 }
 
-impl AsRef<str> for AltDsid {
+impl From<String> for AltDSID {
+    fn from(value: String) -> Self {
+        AltDSID(value)
+    }
+}
+
+impl AsRef<str> for AltDSID {
     fn as_ref(&self) -> &str {
         &self.0
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
-pub struct IdmsToken(pub(super) String);
+pub struct IDMSToken(pub(super) String);
 
-impl IdmsToken {
+impl IDMSToken {
     /// Read the identity token without requiring app tokens or an account identifier.
     pub fn from_response_headers(
         headers: &HeaderMap,
-    ) -> Result<Option<IdmsToken>, ResponseTokenError> {
+    ) -> Result<Option<IDMSToken>, ResponseTokenError> {
         let name = "x-apple-identity-token";
         let token = single_header(headers, name)?
             .map(|value| header_token(value, name))
             .transpose()?;
 
-        Ok(token.map(|(_, token)| IdmsToken(token.token)))
+        Ok(token.map(|(_, token)| IDMSToken(token.token)))
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct SessionKey(Vec<u8>);
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct AuthCookie(Vec<u8>);
 
@@ -68,13 +77,13 @@ pub struct AuthCookie(Vec<u8>);
 /// Kept separate from service tokens and the continuation token; never logged.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct MasterToken {
-    idms_token: IdmsToken,
+    idms_token: IDMSToken,
     session_key: SessionKey,
     cookie: AuthCookie,
 }
 
 impl MasterToken {
-    pub fn new(idms_token: IdmsToken, session_key: SessionKey, cookie: AuthCookie) -> Self {
+    pub fn new(idms_token: IDMSToken, session_key: SessionKey, cookie: AuthCookie) -> Self {
         Self {
             idms_token,
             session_key,
@@ -90,7 +99,7 @@ impl MasterToken {
                 .ok_or(ResponseTokenError::InvalidHeader(name))
         };
 
-        let idms_token = IdmsToken::from_response_headers(headers)?
+        let idms_token = IDMSToken::from_response_headers(headers)?
             .ok_or(ResponseTokenError::InvalidHeader("x-apple-identity-token"))?;
         let session_key = decode("x-apple-session-key")?;
         let cookie = decode("x-apple-encrypted-session-key")?;
@@ -109,21 +118,65 @@ impl MasterToken {
             })
         }
     }
+
+    /// Build the master credential from a piggyback validate-code response, whose
+    /// `x-apple-identity-token` is the compact `com.apple.gs.idms.auth:<idms token>` form
+    /// rather than the web completion's four-field token.
+    pub fn from_piggyback_headers(headers: &HeaderMap) -> Result<Self, ResponseTokenError> {
+        let decode = |name| {
+            header_text(headers, name)?
+                .and_then(|value| BASE64_STANDARD.decode(value).ok())
+                .ok_or(ResponseTokenError::InvalidHeader(name))
+        };
+
+        let identity = single_header(headers, "x-apple-identity-token")?
+            .ok_or(ResponseTokenError::InvalidHeader("x-apple-identity-token"))?;
+        let (_service, idms) = compact_header_token(identity, "x-apple-identity-token")?;
+        let session_key = decode("x-apple-session-key")?;
+        let cookie = decode("x-apple-encrypted-session-key")?;
+
+        if session_key.len() != 32 {
+            Err(ResponseTokenError::InvalidHeader("x-apple-session-key"))
+        } else if cookie.is_empty() {
+            Err(ResponseTokenError::InvalidHeader(
+                "x-apple-encrypted-session-key",
+            ))
+        } else {
+            Ok(MasterToken {
+                idms_token: IDMSToken(idms.token),
+                session_key: SessionKey(session_key),
+                cookie: AuthCookie(cookie),
+            })
+        }
+    }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(transparent)]
 pub struct ServerProvidedData(pub(super) Dictionary);
 
 impl ServerProvidedData {
-    pub fn alt_dsid(&self) -> Option<AltDsid> {
-        Some(AltDsid(self.0.get("adsid")?.as_string()?.to_string()))
+    pub fn alt_dsid(&self) -> Option<AltDSID> {
+        Some(AltDSID(self.0.get("adsid")?.as_string()?.to_string()))
     }
 
-    pub fn idms_token(&self) -> Option<IdmsToken> {
-        Some(IdmsToken(
+    pub fn idms_token(&self) -> Option<IDMSToken> {
+        Some(IDMSToken(
             self.0.get("GsIdmsToken")?.as_string()?.to_string(),
         ))
+    }
+
+    /// The field names present in the server-provided data — for locating a token
+    /// grandslam does not yet model (e.g. the circle passwordless token), without
+    /// logging any value.
+    pub fn keys(&self) -> Vec<String> {
+        self.0.keys().map(String::from).collect()
+    }
+
+    /// A string field by name, for a token grandslam does not model as its own
+    /// accessor yet.
+    pub fn string(&self, key: &str) -> Option<String> {
+        Some(self.0.get(key)?.as_string()?.to_string())
     }
 
     pub fn session_key(&self) -> Option<SessionKey> {
@@ -156,6 +209,30 @@ impl ServerProvidedData {
     pub fn tokens(&self) -> Option<TokenBag> {
         Some(TokenBag(self.0.get("t")?.as_dictionary()?.clone()))
     }
+
+    /// A scoped token from the SPD token dictionary (`t`) by its reverse-DNS name,
+    /// e.g. the circle passwordless token `com.apple.gs.idms.plt`
+    /// (`_AKPasswordlessTokenKey`) or its companion `com.apple.gs.idmsdata`
+    /// (`_AKIdmsDataTokenKey`). Tolerates both the `{token, duration, expiry}` shape
+    /// and a bare string value.
+    pub fn scoped_token(&self, name: &str) -> Option<String> {
+        let value = self.0.get("t")?.as_dictionary()?.get(name)?;
+        match plist::from_value::<RawToken>(value) {
+            Ok(token) => Some(token.token),
+            Err(_) => value.as_string().map(str::to_string),
+        }
+    }
+
+    /// The field names present in the SPD token dictionary (`t`) — for confirming a
+    /// scoped token (e.g. `com.apple.gs.idms.plt`) is actually delivered, without
+    /// logging any value.
+    pub fn scoped_token_names(&self) -> Vec<String> {
+        self.0
+            .get("t")
+            .and_then(plist::Value::as_dictionary)
+            .map(|dict| dict.keys().map(String::from).collect())
+            .unwrap_or_default()
+    }
 }
 
 #[derive(Debug, Error)]
@@ -167,8 +244,8 @@ pub enum AppTokenRequestError {
     #[error("The provided authentication token is not valid")]
     InvalidAuthToken,
     // vvv Internal errors vvv
-    #[error("Invalid URL bag")]
-    InvalidURLBag,
+    #[error("Invalid URL bag: {0}")]
+    URLBag(#[from] URLBagError),
     #[error("Network error: {0}")]
     Network(#[from] reqwest::Error),
     #[error("Failed to parse the app token request response: {0}")]
@@ -176,29 +253,44 @@ pub enum AppTokenRequestError {
     #[error("Failed to parse the app token request response")]
     Structure(Dictionary),
     #[error("Invalid token returned by the server")]
-    InvalidResponse(Dictionary),
+    InvalidResponse,
+    #[error("The server returned no {0} token")]
+    MissingToken(String),
 }
 
 #[derive(Clone)]
-pub struct AccountHTTPSession<'lt, 'adi> {
-    pub http_session: AnisetteHTTPSession<'lt, 'adi>,
-    pub alt_dsid: AltDsid,
+pub struct AccountHTTPSession<'adi> {
+    pub anisette_http_session: AnisetteHTTPSession<'adi>,
+    pub alt_dsid: AltDSID,
 }
 
-impl<'lt, 'adi> AccountHTTPSession<'lt, 'adi> {
-    pub fn new(http_session: AnisetteHTTPSession<'lt, 'adi>, alt_dsid: AltDsid) -> Self {
+impl<'adi> AccountHTTPSession<'adi> {
+    pub fn new(anisette_http_session: AnisetteHTTPSession<'adi>, alt_dsid: AltDSID) -> Self {
         Self {
-            http_session,
+            anisette_http_session,
             alt_dsid,
         }
     }
 
-    pub fn simple_request_builder(&self, method: Method, url: &str) -> RequestBuilder {
-        self.http_session.simple_request_builder(method, url)
+    pub fn device(&self) -> &Device {
+        self.anisette_http_session.device()
+    }
+
+    pub fn application_information(&self) -> &BundleInformation {
+        self.anisette_http_session.application_information()
+    }
+
+    pub fn url_bag(&self) -> &URLBag {
+        self.anisette_http_session.url_bag()
+    }
+
+    pub fn http_request_builder(&self, method: Method, url: &str) -> RequestBuilder {
+        self.anisette_http_session.http_request_builder(method, url)
     }
 
     pub fn anisette_request_builder(&self, method: Method, url: &str) -> ADIResult<RequestBuilder> {
-        self.http_session.anisette_request_builder(method, url)
+        self.anisette_http_session
+            .anisette_request_builder(method, url)
     }
 
     /// Adds Anisette and the account ID; the endpoint's credential is supplied separately.
@@ -231,14 +323,9 @@ impl<'lt, 'adi> AccountHTTPSession<'lt, 'adi> {
         } = master;
         let alt_dsid = self.alt_dsid.0.as_str();
 
-        let gs_service_url = self
-            .http_session
-            .url_bag()
-            .get("gsService")
-            .and_then(Value::as_string)
-            .ok_or(AppTokenRequestError::InvalidURLBag)?;
+        let gs_service_url = self.url_bag().url("gsService")?;
 
-        let cpd = build_client_provided_data(&self.http_session)
+        let cpd = build_client_provided_data(&self.anisette_http_session)
             .map_err(AppTokenRequestError::Anisette)?;
 
         let checksum = Hmac::<Sha256>::new_from_slice(&session_key.0)
@@ -301,7 +388,7 @@ impl<'lt, 'adi> AccountHTTPSession<'lt, 'adi> {
             .ok_or_else(|| AppTokenRequestError::Structure(response_plist.clone()))?;
 
         if encrypted_tokens.len() < 19 {
-            return Err(AppTokenRequestError::InvalidResponse(response_plist));
+            return Err(AppTokenRequestError::InvalidResponse);
         }
 
         let associated_data = &encrypted_tokens[0..3];
@@ -323,7 +410,7 @@ impl<'lt, 'adi> AccountHTTPSession<'lt, 'adi> {
                     aad: associated_data,
                 },
             )
-            .map_err(|_| AppTokenRequestError::InvalidResponse(response_plist.clone()))?;
+            .map_err(|_| AppTokenRequestError::InvalidResponse)?;
 
         let tokens: Dictionary =
             plist::from_bytes(&tokens_data).map_err(AppTokenRequestError::Parsing)?;
@@ -337,7 +424,7 @@ impl<'lt, 'adi> AccountHTTPSession<'lt, 'adi> {
                     .get(app_token_identifier)
                     .and_then(|token| plist::from_value(token).ok())
             })
-            .ok_or_else(|| AppTokenRequestError::InvalidResponse(tokens.0))
+            .ok_or_else(|| AppTokenRequestError::MissingToken(app_token_identifier.to_string()))
     }
 }
 
@@ -366,6 +453,55 @@ pub(super) fn header_text(
 }
 
 /// Parse a `base64(service:token:duration:issued)` header (seconds, then epoch milliseconds).
+/// Parse a token header from the compact form the piggyback (circle) responses use:
+/// `service:token`, `service:token:duration`, or the web four-field form. The validate-code
+/// response omits the issued time, and the master/pet/hb tokens omit the duration too; the
+/// web parsers above require the full four fields, so this one is used only for that flow.
+pub(super) fn compact_header_token(
+    value: &HeaderValue,
+    name: &'static str,
+) -> Result<(String, RawToken), ResponseTokenError> {
+    let value = BASE64_STANDARD
+        .decode(value.as_bytes())
+        .map_err(|_| ResponseTokenError::InvalidHeader(name))?;
+    let value = String::from_utf8(value).map_err(|_| ResponseTokenError::InvalidHeader(name))?;
+
+    let fields: Vec<&str> = value.split(':').collect();
+    let (service, token, duration) = match fields.as_slice() {
+        [service, token] => (*service, *token, 0u64),
+        [service, token, duration] | [service, token, duration, _] => (
+            *service,
+            *token,
+            duration
+                .parse()
+                .map_err(|_| ResponseTokenError::InvalidHeader(name))?,
+        ),
+        _ => return Err(ResponseTokenError::InvalidHeader(name)),
+    };
+    if service.is_empty() || token.is_empty() {
+        return Err(ResponseTokenError::InvalidHeader(name));
+    }
+    let received = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| ResponseTokenError::InvalidHeader(name))?
+        .as_millis() as u64;
+    // No duration means the server did not state a lifetime; keep it usable and let the
+    // server decide, while the master token covers silent renewal.
+    let lifetime_millis = if duration == 0 {
+        365 * 24 * 60 * 60 * 1000
+    } else {
+        duration.saturating_mul(1000)
+    };
+    Ok((
+        service.to_string(),
+        RawToken {
+            token: token.to_string(),
+            duration,
+            expiry_epoch_millis: received.saturating_add(lifetime_millis),
+        },
+    ))
+}
+
 pub(super) fn header_token(
     value: &HeaderValue,
     name: &'static str,
@@ -509,23 +645,23 @@ mod tests {
     fn repeated_or_empty_headers_are_rejected() {
         let name = "x-apple-alternate-id";
         assert_eq!(
-            AltDsid::from_response_headers(&HeaderMap::new()).unwrap(),
+            AltDSID::from_response_headers(&HeaderMap::new()).unwrap(),
             None
         );
 
         let mut headers = HeaderMap::new();
         headers.append(name, HeaderValue::from_static("001234"));
         assert_eq!(
-            AltDsid::from_response_headers(&headers).unwrap(),
-            Some(AltDsid("001234".to_string()))
+            AltDSID::from_response_headers(&headers).unwrap(),
+            Some(AltDSID("001234".to_string()))
         );
 
         headers.append(name, HeaderValue::from_static("005678"));
-        assert!(AltDsid::from_response_headers(&headers).is_err());
+        assert!(AltDSID::from_response_headers(&headers).is_err());
 
         let mut headers = HeaderMap::new();
         headers.insert(name, HeaderValue::from_static(""));
-        assert!(AltDsid::from_response_headers(&headers).is_err());
+        assert!(AltDSID::from_response_headers(&headers).is_err());
     }
 
     #[test]
@@ -542,7 +678,7 @@ mod tests {
 
         headers.insert("x-apple-encrypted-session-key", encoded("cookie"));
         let token = MasterToken::from_response_headers(&headers).unwrap();
-        assert_eq!(token.idms_token, IdmsToken("idms".to_string()));
+        assert_eq!(token.idms_token.0, "idms");
         assert_eq!(token.session_key.0, [7u8; 32]);
     }
 }

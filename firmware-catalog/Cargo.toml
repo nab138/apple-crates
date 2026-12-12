@@ -1,0 +1,22 @@
+[package]
+name = "firmware-catalog"
+license = "MPL-2.0"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+futures-util = "0.3"
+hex = "0.4"
+ios-catalog.workspace = true
+plist.workspace = true
+remote-zip.workspace = true
+reqwest = { workspace = true, features = ["json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror.workspace = true
+transparency-log.workspace = true
+
+[dev-dependencies]
+apple-certificates.workspace = true
+tokio.workspace = true
+transparency-log.workspace = true

@@ -5,6 +5,7 @@
 //!
 //! What callers get is the raw vCards; this crate does not interpret them.
 
+use contacts_data::{AddressBook, ContactResource, ContactsError, VCard};
 use reqwest::{Method, Url};
 use thiserror::Error;
 
@@ -22,20 +23,12 @@ const CARDDAV: &str = "urn:ietf:params:xml:ns:carddav";
 const MAX_BOOKS: usize = 32;
 
 #[derive(Debug, Error)]
-pub enum ContactsError {
+pub enum CardDAVError {
     #[error("the account has no iCloud Contacts server")]
     NoServer,
     /// The DSID and token were refused: the session must be renewed.
     #[error("iCloud Contacts refused the account's session")]
     Unauthorized,
-    #[error("A new contact must have a valid vCard and UUID.")]
-    InvalidCard,
-    #[error("This contact changed in iCloud. Refresh it before saving or deleting.")]
-    Conflict,
-    #[error("The server did not provide a strong contact version; editing is unavailable.")]
-    MissingVersion,
-    #[error("The server returned an unsafe contact URL.")]
-    UnsafeUrl,
     #[error("cannot generate device authentication data: {0}")]
     Anisette(#[from] adi::proxy::ADIError),
     #[error("cannot reach iCloud Contacts: {0}")]
@@ -46,6 +39,8 @@ pub enum ContactsError {
     Xml(String),
     #[error("iCloud Contacts did not say where {0} is")]
     Missing(&'static str),
+    #[error("{0}")]
+    Contact(#[from] ContactsError),
 }
 
 impl AccountSettings {
@@ -59,17 +54,17 @@ impl AccountSettings {
 }
 
 /// 401 means the session itself was refused, which the caller can renew.
-fn status_error(status: u16, what: &'static str) -> ContactsError {
+fn status_error(status: u16, what: &'static str) -> CardDAVError {
     match status {
-        401 => ContactsError::Unauthorized,
-        status => ContactsError::Status(status, what),
+        401 => CardDAVError::Unauthorized,
+        status => CardDAVError::Status(status, what),
     }
 }
 
 /// The `href`s of `<response>`s in a multistatus whose `<prop>` holds an
 /// element named `want` (in `ns`), with that element's text.
-fn responses(xml: &str, ns: &str, want: &str) -> Result<Vec<(String, String)>, ContactsError> {
-    let doc = roxmltree::Document::parse(xml).map_err(|e| ContactsError::Xml(e.to_string()))?;
+fn responses(xml: &str, ns: &str, want: &str) -> Result<Vec<(String, String)>, CardDAVError> {
+    let doc = roxmltree::Document::parse(xml).map_err(|e| CardDAVError::Xml(e.to_string()))?;
     let is = |n: &roxmltree::Node, ns: &str, name: &str| {
         n.is_element() && n.tag_name().name() == name && n.tag_name().namespace() == Some(ns)
     };
@@ -111,25 +106,9 @@ fn responses(xml: &str, ns: &str, want: &str) -> Result<Vec<(String, String)>, C
     Ok(out)
 }
 
-fn join(base: &Url, href: &str) -> Result<Url, ContactsError> {
+fn join(base: &Url, href: &str) -> Result<Url, CardDAVError> {
     base.join(href)
-        .map_err(|e| ContactsError::Xml(format!("bad href {href:?}: {e}")))
-}
-
-/// An address book discovered from the account's CardDAV home.
-#[derive(Clone)]
-pub struct AddressBook {
-    pub url: String,
-    pub name: String,
-}
-
-/// A raw card and the identity/version required for conditional writes.
-/// Contact content is deliberately omitted from Debug output.
-#[derive(Clone)]
-pub struct ContactResource {
-    pub url: String,
-    pub etag: Option<String>,
-    pub vcard: String,
+        .map_err(|e| CardDAVError::Xml(format!("bad href {href:?}: {e}")))
 }
 
 fn checked_url(value: &str) -> Result<Url, ContactsError> {
@@ -153,7 +132,7 @@ fn strong_etag(value: Option<&str>) -> Result<&str, ContactsError> {
         .ok_or(ContactsError::MissingVersion)
 }
 
-fn parse_contacts(base: &Url, xml: &str) -> Result<Vec<ContactResource>, ContactsError> {
+fn parse_contacts(base: &Url, xml: &str) -> Result<Vec<ContactResource>, CardDAVError> {
     let versions: std::collections::HashMap<_, _> =
         responses(xml, DAV, "getetag")?.into_iter().collect();
     responses(xml, CARDDAV, "address-data")?
@@ -171,7 +150,7 @@ fn parse_contacts(base: &Url, xml: &str) -> Result<Vec<ContactResource>, Contact
         .collect()
 }
 
-impl ICloudSession<'_, '_> {
+impl ICloudSession<'_> {
     async fn dav(
         &self,
         method: &'static str,
@@ -179,7 +158,7 @@ impl ICloudSession<'_, '_> {
         depth: &str,
         body: &'static str,
         what: &'static str,
-    ) -> Result<String, ContactsError> {
+    ) -> Result<String, CardDAVError> {
         let method = Method::from_bytes(method.as_bytes()).expect("a WebDAV method name");
         let response = self
             .icloud_request_builder(method, url.as_str())?
@@ -197,7 +176,7 @@ impl ICloudSession<'_, '_> {
 
     /// Every vCard in every address book on `server` (an account's
     /// [`AccountSettings::contacts_url`]).
-    pub async fn address_books(&self, server: &str) -> Result<Vec<AddressBook>, ContactsError> {
+    pub async fn address_books(&self, server: &str) -> Result<Vec<AddressBook>, CardDAVError> {
         let server = checked_url(server)?;
 
         let found = self
@@ -213,7 +192,7 @@ impl ICloudSession<'_, '_> {
             .into_iter()
             .map(|(_, href)| href)
             .find(|h| !h.is_empty())
-            .ok_or(ContactsError::Missing("the principal"))?;
+            .ok_or(CardDAVError::Missing("the principal"))?;
         let principal = checked_url(join(&server, &principal)?.as_str())?;
 
         let found = self
@@ -229,7 +208,7 @@ impl ICloudSession<'_, '_> {
             .into_iter()
             .map(|(_, href)| href)
             .find(|h| !h.is_empty())
-            .ok_or(ContactsError::Missing("the address book home"))?;
+            .ok_or(CardDAVError::Missing("the address book home"))?;
         let home = checked_url(join(&principal, &home)?.as_str())?;
 
         let found = self
@@ -243,7 +222,7 @@ impl ICloudSession<'_, '_> {
             .await?;
         // A collection whose resourcetype contains <c:addressbook/>.
         let doc =
-            roxmltree::Document::parse(&found).map_err(|e| ContactsError::Xml(e.to_string()))?;
+            roxmltree::Document::parse(&found).map_err(|e| CardDAVError::Xml(e.to_string()))?;
         let mut books = Vec::new();
         for response in doc
             .descendants()
@@ -275,16 +254,13 @@ impl ICloudSession<'_, '_> {
             }
         }
         if books.is_empty() {
-            return Err(ContactsError::Missing("an address book"));
+            return Err(CardDAVError::Missing("an address book"));
         }
 
         Ok(books.into_iter().take(MAX_BOOKS).collect())
     }
 
-    pub async fn contacts(
-        &self,
-        book: &AddressBook,
-    ) -> Result<Vec<ContactResource>, ContactsError> {
+    pub async fn contacts(&self, book: &AddressBook) -> Result<Vec<ContactResource>, CardDAVError> {
         let url = checked_url(&book.url)?;
         let found = self.dav("REPORT", &url, "1",
             r#"<?xml version="1.0" encoding="UTF-8"?><c:addressbook-query xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:carddav"><d:prop><d:getetag/><c:address-data/></d:prop></c:addressbook-query>"#,
@@ -293,7 +269,7 @@ impl ICloudSession<'_, '_> {
     }
 
     /// Compatibility reader for consumers that only need the raw cards.
-    pub async fn contact_cards(&self, server: &str) -> Result<Vec<String>, ContactsError> {
+    pub async fn contact_cards(&self, server: &str) -> Result<Vec<String>, CardDAVError> {
         let mut cards = Vec::new();
         for book in self.address_books(server).await? {
             cards.extend(
@@ -311,14 +287,14 @@ impl ICloudSession<'_, '_> {
         &self,
         book: &AddressBook,
         card: &str,
-    ) -> Result<ContactResource, ContactsError> {
+    ) -> Result<ContactResource, CardDAVError> {
         let mut base = checked_url(&book.url)?;
         if !base.path().ends_with('/') {
             base.set_path(&format!("{}/", base.path()));
         }
         // The card keeps the same UID across retries, including a timeout
         // after a successful PUT. If-None-Match then prevents duplicate cards.
-        let parsed = crate::VCard::parse(card).map_err(|_| ContactsError::InvalidCard)?;
+        let parsed = VCard::parse(card).map_err(|_| ContactsError::InvalidCard)?;
         let id = parsed
             .uid()
             .and_then(|id| uuid::Uuid::parse_str(id).ok())
@@ -332,7 +308,7 @@ impl ICloudSession<'_, '_> {
         &self,
         contact: &ContactResource,
         card: &str,
-    ) -> Result<ContactResource, ContactsError> {
+    ) -> Result<ContactResource, CardDAVError> {
         let etag = strong_etag(contact.etag.as_deref())?;
         self.put_contact(&checked_url(&contact.url)?, Some(etag), card)
             .await
@@ -343,7 +319,7 @@ impl ICloudSession<'_, '_> {
         url: &Url,
         etag: Option<&str>,
         card: &str,
-    ) -> Result<ContactResource, ContactsError> {
+    ) -> Result<ContactResource, CardDAVError> {
         let request = self
             .icloud_request_builder(Method::PUT, url.as_str())?
             .header("Content-Type", "text/vcard; charset=utf-8")
@@ -356,7 +332,7 @@ impl ICloudSession<'_, '_> {
         let response = request.send().await?;
         let status = response.status().as_u16();
         if status == 412 {
-            return Err(ContactsError::Conflict);
+            return Err(ContactsError::Conflict.into());
         }
         if !matches!(status, 200 | 201 | 204) {
             return Err(status_error(status, "saving the contact"));
@@ -375,7 +351,7 @@ impl ICloudSession<'_, '_> {
         })
     }
 
-    pub async fn delete_contact(&self, contact: &ContactResource) -> Result<(), ContactsError> {
+    pub async fn delete_contact(&self, contact: &ContactResource) -> Result<(), CardDAVError> {
         let url = checked_url(&contact.url)?;
         let etag = strong_etag(contact.etag.as_deref())?;
         let response = self
@@ -385,7 +361,7 @@ impl ICloudSession<'_, '_> {
             .await?;
         match response.status().as_u16() {
             200 | 204 => Ok(()),
-            412 => Err(ContactsError::Conflict),
+            412 => Err(ContactsError::Conflict.into()),
             status => Err(status_error(status, "deleting the contact")),
         }
     }

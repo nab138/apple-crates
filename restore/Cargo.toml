@@ -1,0 +1,17 @@
+[package]
+name = "restore"
+license = "MPL-2.0"
+version = "0.1.0"
+edition = "2024"
+description = "Restoring and updating iOS devices, virtual and physical: the sequence from DFU or recovery mode to restore mode, over idevice's transports"
+
+[dependencies]
+crc32fast = "1"
+idevice = { version = "0.1.64", features = ["restore", "restore_recovery", "tss"] }
+log = "0.4"
+plist.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

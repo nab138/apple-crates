@@ -1,0 +1,13 @@
+[package]
+name = "restore-seal-patch"
+license = "MPL-2.0"
+version = "0.1.0"
+description = "Offline iOS 27 APFS seal patch: retype apfs_sealvolume's root-hash algorithm, re-attest its Mach-O code directory, and update the restore trust cache, without mounting"
+edition = "2024"
+repository = "https://github.com/Dadoum/apple-crates"
+
+[dependencies]
+apfs-patch.workspace = true
+macho.workspace = true
+sha2.workspace = true
+thiserror.workspace = true

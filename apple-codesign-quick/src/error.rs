@@ -31,6 +31,14 @@ pub enum CodeSignError {
     ProvisioningProfile(String),
     #[error("The CMS signature is {actual} bytes, exceeding the {reserved} byte reservation")]
     SignatureTooLarge { actual: usize, reserved: usize },
+    #[error("The signing certificate names no team")]
+    MissingTeamID,
+    #[error("Cannot embed a provisioning profile in an ad-hoc signature: {0}")]
+    ProfileWithAdHocSignature(PathBuf),
+    #[error(
+        "There are signing inputs for a path that is not a bundle in the one being signed: {0}"
+    )]
+    UnknownBundle(PathBuf),
 }
 
 impl CodeSignError {
@@ -39,6 +47,22 @@ impl CodeSignError {
         move |source| CodeSignError::Io {
             path: path.to_path_buf(),
             source,
+        }
+    }
+
+    /// For `map_err`: a Mach-O error in `path`.
+    pub(crate) fn from_macho(path: &Path) -> impl FnOnce(macho::Error) -> CodeSignError + '_ {
+        move |error| match error {
+            macho::Error::Malformed(message) => CodeSignError::macho(path, message),
+            macho::Error::NoHeaderPadding { signature_len } => {
+                CodeSignError::NeedsCodeSignatureAllocation {
+                    path: path.to_path_buf(),
+                    signature_len,
+                }
+            }
+            error @ (macho::Error::HeaderFull { .. }
+            | macho::Error::Unsupported(_)
+            | macho::Error::Unencodable(_)) => CodeSignError::macho(path, error.to_string()),
         }
     }
 

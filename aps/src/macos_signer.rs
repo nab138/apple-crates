@@ -2,7 +2,7 @@ mod constants;
 #[cfg(test)]
 mod vectors;
 
-use crate::{ActivationSignature, ActivationSigner, activation::sign_sha1};
+use crate::{ActivationSignature, ActivationSigner, sign_sha1};
 use constants::{CERTIFICATE_AUTHORITY_CHAIN, IDENTITIES, SigningIdentity};
 use rsa::{
     BigUint, RsaPrivateKey,

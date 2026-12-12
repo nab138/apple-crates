@@ -54,6 +54,8 @@ pub async fn catalog(client: &reqwest::Client) -> Result<Catalog, Error> {
 pub enum Error {
     #[error("Cannot reach Apple's software catalog: {0}")]
     Network(#[from] reqwest::Error),
+    #[error("Cannot read the restore image: {0}")]
+    Image(#[from] remote_zip::RemoteZipError),
     #[error("Apple's software catalog is malformed")]
     InvalidCatalog,
 }

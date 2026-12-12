@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>cfgs</key>
+	<dict>
+		<key>abs-enable</key>
+		<integer>1</integer>
+		<key>custodian</key>
+		<dict>
+			<key>codeLength</key>
+			<integer>6</integer>
+			<key>maxSessionTTL</key>
+			<integer>900</integer>
+		</dict>
+		<key>gsEndpointIdentifiers</key>
+		<array>
+			<string>grandslam</string>
+			<string>gsa</string>
+		</array>
+		<key>is-in-line-flow-supported</key>
+		<true/>
+	</dict>
+	<key>env</key>
+	<dict>
+		<key>apsEnv</key>
+		<string>production</string>
+		<key>idmsEnv</key>
+		<string>IdMS</string>
+	</dict>
+	<key>urls</key>
+	<dict>
+		<key>atoprvAccountLocked</key>
+		<string>https://gsa.apple.com/appleid/account/manage/locked</string>
+		<key>gsService</key>
+		<string>https://gsa.apple.com/grandslam/GsService2</string>
+		<key>loadPersonalInfoUI</key>
+		<string>https://gsa.apple.com/appleid/settings/account/manage</string>
+		<key>midFinishProvisioning</key>
+		<string>https://gsa.apple.com/grandslam/MidService/finishMachineProvisioning</string>
+		<key>midStartProvisioning</key>
+		<string>https://gsa.apple.com/grandslam/MidService/startMachineProvisioning</string>
+		<key>validateCode</key>
+		<string>https://gsa.apple.com/grandslam/GsService2/validate</string>
+	</dict>
+</dict>
+</plist>

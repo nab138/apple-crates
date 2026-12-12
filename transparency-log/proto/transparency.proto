@@ -1,0 +1,83 @@
+// Reconstructed from blacktop/ipsw (MIT), internal/download/pcc/Transparency.pb.go.
+// Only the messages and enums the Private Cloud Compute client uses are kept.
+syntax = "proto3";
+
+enum ProtocolVersion {
+  UNKNOWN_VERSION = 0;
+  V1 = 1;
+  V2 = 2;
+  V3 = 3;
+  FUTURE = 999999999;
+}
+
+enum Application {
+  UNKNOWN_APPLICATION = 0;
+  IDS_MESSAGING = 1;
+  PRIVATE_CLOUD_COMPUTE = 5;
+  PRIVATE_CLOUD_COMPUTE_INTERNAL = 6;
+}
+
+enum Status {
+  UNKNOWN_STATUS = 0;
+  OK = 1;
+  MUTATION_PENDING = 3;
+  ALREADY_EXISTS = 4;
+  INTERNAL_ERROR = 5;
+  INVALID_REQUEST = 6;
+  NOT_FOUND = 7;
+}
+
+enum LogType {
+  UNKNOWN_LOG = 0;
+  PER_APPLICATION_CHANGE_LOG = 1;
+  PER_APPLICATION_TREE = 2;
+  TOP_LEVEL_TREE = 3;
+  CT_LOG = 4;
+  AT_LOG = 5;
+}
+
+enum MapType {
+  UNKNOWN_MAP = 0;
+  PER_APP_OBJECT_MAP = 1;
+}
+
+enum NodeType {
+  PACL_NODE = 0;
+  PAT_NODE = 1;
+  PAT_CONFIG_NODE = 2;
+  TLT_NODE = 3;
+  TLT_CONFIG_NODE = 4;
+  LOG_CLOSED_NODE = 5;
+  CT_NODE = 6;
+  ATL_NODE = 7;
+}
+
+message Signature {
+  enum SignatureAlgorithm {
+    UNKNOWN = 0;
+    ECDSA_SHA256 = 1;
+  }
+  bytes signature = 1;
+  bytes signingKeySPKIHash = 2;
+  SignatureAlgorithm algorithm = 3;
+}
+
+message SignedObject {
+  bytes object = 1;
+  Signature signature = 2;
+}
+
+message LogHead {
+  uint64 logBeginningMs = 1;
+  uint64 logSize = 2;
+  bytes logHeadHash = 3;
+  uint64 revision = 4;
+  LogType logType = 5;
+  Application application = 6;
+  uint64 treeId = 7;
+  uint64 timestampMs = 8;
+}
+
+message ChangeLogNodeV2 {
+  bytes mutation = 1;
+}

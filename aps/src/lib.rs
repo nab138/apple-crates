@@ -4,13 +4,18 @@
 //! push token. Neither operation requires an Apple account or anisette.
 
 mod activation;
+mod certified_key;
 mod connection;
 mod macos_signer;
 mod protocol;
 
 pub use activation::{
-    ActivationDevice, ActivationError, ActivationSignature, ActivationSigner, IdentityError,
-    PushIdentity, activate
+    ActivationDevice, ActivationError, ActivationSignature, ActivationSigner, PushIdentity,
+    activate,
+};
+pub use certified_key::{
+    CertifiedKey, IdentityError, NonceError, NonceKind, certificate_signing_request, sign_sha1,
+    signed_nonce,
 };
 pub use connection::{
     ConnectError, Event, Notification, PushConnection, PushToken, SendError, SendStatus,
@@ -18,6 +23,3 @@ pub use connection::{
 pub use macos_signer::MacOsActivationSigner;
 pub use protocol::CourierError;
 
-/// DER-encoded Apple root needed by the push configuration HTTPS endpoint.
-/// Add it to the HTTP client's trust store before connecting.
-pub const APPLE_ROOT_CA: &[u8] = include_bytes!("../certs/AppleRootCA.der");

@@ -1,3 +1,4 @@
+#[allow(deprecated)]
 use apple_codesign_quick::{
     BundleSigningSettings, CodeSignError, ProvisioningProfile, Result, RustCryptoCmsSigner,
     sign_bundle,
@@ -25,6 +26,8 @@ fn main() -> ExitCode {
     }
 }
 
+// The CLI keeps its arguments, including --team-id, which the new API takes from the certificate.
+#[allow(deprecated)]
 fn sign(args: &CliArgs) -> Result<()> {
     let mobileprovision = read_file(&args.mobileprovision)?;
     let profile = ProvisioningProfile::parse(&mobileprovision)?;

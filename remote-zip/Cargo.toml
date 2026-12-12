@@ -1,0 +1,15 @@
+[package]
+name = "remote-zip"
+license = "MPL-2.0"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+async_http_range_reader = "0.12"
+async_zip = { version = "0.0.18", features = ["deflate", "tokio"] }
+reqwest.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["net", "io-util"] }

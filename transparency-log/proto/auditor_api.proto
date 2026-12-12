@@ -1,0 +1,69 @@
+// Reconstructed from blacktop/ipsw (MIT), internal/download/pcc/AuditorApi.pb.go.
+syntax = "proto3";
+
+import "transparency.proto";
+import "at_service_api.proto";
+
+message ListTreesRequest {
+  ProtocolVersion version = 1;
+  string requestUuid = 2;
+}
+
+message ListTreesResponse {
+  message Tree {
+    enum State {
+      UNKNOWN = 0;
+      STAGED = 1;
+      ACTIVE = 2;
+      RETIRED = 3;
+    }
+    uint64 treeId = 1;
+    uint64 logBeginningMs = 2;
+    oneof Type {
+      LogType logType = 3;
+      MapType mapType = 4;
+    }
+    Application application = 5;
+    State state = 6;
+    uint64 mergeGroups = 7;
+    bytes publicKeyBytes = 8;
+  }
+  Status status = 1;
+  repeated Tree trees = 2;
+}
+
+message LogLeavesRequest {
+  ProtocolVersion version = 1;
+  uint64 treeId = 2;
+  uint64 startIndex = 4;
+  uint64 endIndex = 5;
+  string requestUuid = 6;
+  uint32 startMergeGroup = 7;
+  uint32 endMergeGroup = 8;
+  ATLogDataType dataType = 50;
+}
+
+message LogLeavesResponse {
+  message Leaf {
+    NodeType nodeType = 1;
+    bytes nodeBytes = 2;
+    uint64 index = 3;
+    uint32 mergeGroup = 4;
+    bytes rawData = 5;
+    bytes metadata = 6;
+  }
+  Status status = 1;
+  repeated Leaf leaves = 3;
+}
+
+message LogHeadRequest {
+  ProtocolVersion version = 1;
+  uint64 treeId = 2;
+  int64 revision = 4;
+  string requestUuid = 5;
+}
+
+message LogHeadResponse {
+  Status status = 1;
+  SignedObject logHead = 4;
+}

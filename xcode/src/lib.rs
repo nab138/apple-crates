@@ -221,40 +221,38 @@ impl AppToken for XcodeToken {
     const APP_TOKEN_IDENTIFIER: &'static str = "com.apple.gs.xcode.auth";
 }
 
-pub struct XcodeSession<'a, 'b> {
-    pub http_session: AppHTTPSession<'a, 'b, XcodeToken>,
+pub struct XcodeSession<'adi> {
+    pub app_http_session: AppHTTPSession<'adi, XcodeToken>,
 }
 
-impl<'a, 'b> XcodeSession<'a, 'b> {
-    pub fn new(http_session: AccountHTTPSession<'a, 'b>, token: Token<XcodeToken>) -> Self {
+impl<'adi> XcodeSession<'adi> {
+    pub fn new(account_http_session: AccountHTTPSession<'adi>, token: Token<XcodeToken>) -> Self {
         Self {
-            http_session: AppHTTPSession::new(http_session, token),
+            app_http_session: AppHTTPSession::new(account_http_session, token),
         }
     }
 
-    pub fn simple_request_builder(&self, method: Method, url: &str) -> RequestBuilder {
-        self.http_session.simple_request_builder(method, url)
+    pub fn http_request_builder(&self, method: Method, url: &str) -> RequestBuilder {
+        self.app_http_session.http_request_builder(method, url)
     }
 
     pub fn anisette_request_builder(&self, method: Method, url: &str) -> ADIResult<RequestBuilder> {
-        self.http_session.anisette_request_builder(method, url)
+        self.app_http_session.anisette_request_builder(method, url)
     }
 
     pub fn account_request_builder(&self, method: Method, url: &str) -> ADIResult<RequestBuilder> {
-        self.http_session.account_request_builder(method, url)
+        self.app_http_session.account_request_builder(method, url)
     }
 
     pub fn app_request_builder(&self, method: Method, url: &str) -> ADIResult<RequestBuilder> {
-        self.http_session.app_request_builder(method, url)
+        self.app_http_session.app_request_builder(method, url)
     }
 
     pub async fn perform_developer_action_base<T: DeveloperActionBase>(
         &self,
         developer_action: T,
     ) -> Result<Dictionary, XcodeError> {
-        let locale = sys_locale::get_locale()
-            .unwrap_or_else(|| String::from("en-US"))
-            .replace('-', "_");
+        let locale = self.app_http_session.device().locale.language.clone();
 
         let url = format!(
             "https://developerservices2.apple.com/services/{PROTOCOL_VERSION}/{}",

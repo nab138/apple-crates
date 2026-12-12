@@ -1,0 +1,11 @@
+// Reconstructed from blacktop/ipsw (MIT), internal/download/pcc/ATServiceApi.pb.go.
+syntax = "proto3";
+
+enum ATLogDataType {
+  UNKNOWN = 0;
+  RELEASE = 1;
+  KEYBUNDLE_TGT = 3;
+  KEYBUNDLE_OTT = 4;
+  KEYBUNDLE_OHTTP = 5;
+  TEST_MARKER = 100;
+}

@@ -1,0 +1,210 @@
+// Octagon wire messages, reverse-engineered from TrustedPeers.framework (TPPB*
+// `writeTo:`), TrustedPeersHelper (swift-protobuf `decodeMessage` of the
+// Cuttlefish requests), the OTBottle messages, CKKS's CKKSSerializedKey and
+// iCloud-for-Windows' OTPairingMessage.proto descriptor (kccadp.dll). Field
+// numbers must match the wire exactly; fields are declared in numeric order
+// because quick-protobuf writes them in declaration order and the peers sign
+// the resulting bytes. Regenerate src/proto.rs with the command in README.md.
+syntax = "proto2";
+
+// --- TPPB: the signed peer infos -------------------------------------------
+
+// TPPBPeerPermanentInfo. sdid(7), lduid(8) and idMSTrustTimestamp(9) are absent
+// on a fresh peer and left out.
+message PeerPermanentInfo {
+  optional uint64 epoch = 1;
+  optional bytes signing_pub_key = 2;
+  optional bytes encryption_pub_key = 3;
+  optional string machine_id = 4;
+  optional string model_id = 5;
+  optional uint64 creation_time = 6;
+}
+
+// TPPBPeerStableInfo, only the fields a joining peer needs.
+message PeerStableInfo {
+  optional uint64 clock = 1;
+  optional uint64 frozen_policy_version = 2;
+  optional string frozen_policy_hash = 3;
+  optional string os_version = 5;
+  optional string device_name = 6;
+  optional string serial_number = 9;
+  optional uint64 flexible_policy_version = 10;
+  optional string flexible_policy_hash = 11;
+  // 0 FOLLOWING, 1 ENABLED, 2 DISABLED.
+  optional int32 user_controllable_view_status = 12;
+}
+
+// TPPBPeerDynamicInfo. included/excluded are bare peerID strings (confirmed
+// against live circle peers); dispositions(4) and positivelyExcludeds(6) are
+// left out.
+message PeerDynamicInfo {
+  optional uint64 clock = 1;
+  repeated string included = 2;
+  repeated string excluded = 3;
+  repeated bytes preapprovals = 5;
+}
+
+// TPPBVoucher. The reason is kept as a number so a newer sponsor's values
+// round-trip.
+message PeerVoucher {
+  optional int32 reason = 1;
+  optional string beneficiary = 2;
+  optional string sponsor = 3;
+}
+
+// --- Cuttlefish -------------------------------------------------------------
+
+// SignedPeer*Info and SignedVoucher: an info and the peer's signature over it.
+// The info stays raw bytes because the signature covers exactly those bytes.
+message SignedInfo {
+  optional bytes data = 1;
+  optional bytes signature = 2;
+}
+
+message Peer {
+  optional string peer_id = 1;
+  optional SignedInfo permanent_info = 2;
+  optional SignedInfo stable_info = 3;
+  optional SignedInfo dynamic_info = 4;
+  repeated SignedInfo vouchers = 5;
+}
+
+// One entry of the circle feed. A removal carries no peer.
+message PeerDifference {
+  optional Peer peer = 3;
+}
+
+message Changes {
+  optional string change_token = 1;
+  repeated PeerDifference differences = 2;
+  optional bytes recovery_signing_pub_key = 3;
+  optional bytes recovery_encryption_pub_key = 4;
+  optional bool more = 5;
+}
+
+// The response envelope of establish, joinWithVoucher and fetchChanges. Field 2
+// is `actionable_information` for fetchChanges and the repeated
+// `zone_key_hierarchy_records` otherwise; the CKKS layer parses the records.
+message Reply {
+  optional Changes changes = 1;
+  repeated bytes key_hierarchy_records = 2;
+}
+
+// metrics(2) and accountInfo(3) are telemetry and left off.
+message FetchChangesRequest {
+  optional string change_token = 1;
+}
+
+// bottle(2), metrics(5) and accountInfo(6) are left off for a first establish.
+message EstablishRequest {
+  optional Peer peer = 1;
+  repeated bytes view_keys = 3;
+  repeated bytes tlk_shares = 4;
+}
+
+// The voucher rides inside peer.vouchers. bottle(3), trustedDevicesVersion(6),
+// metrics(7) and accountInfo(8) are left off.
+message JoinWithVoucherRequest {
+  optional string change_token = 1;
+  optional Peer peer = 2;
+  repeated bytes tlk_shares = 4;
+  repeated bytes view_keys = 5;
+}
+
+message FetchRecoverableTLKSharesRequest {
+  optional string peer_id = 1;
+}
+
+// filter 1 asks for viable bottles only; the reference client also sends an
+// empty field 2.
+message FetchViableBottlesRequest {
+  optional uint64 filter = 1;
+  optional bytes unknown = 2;
+}
+
+// The wrapping Bottle: the OTBottle stays raw bytes because the escrowed key and
+// the creating peer signed exactly those bytes.
+message BottleWrapper {
+  optional bytes otbottle = 2;
+  optional bytes escrowed_key_signature = 4;
+  optional bytes peer_key_signature = 5;
+}
+
+message ViableBottleEntry {
+  optional string bottle_id = 1;
+  optional BottleWrapper wrapper = 2;
+}
+
+message FetchViableBottlesResponse {
+  repeated ViableBottleEntry bottles = 1;
+}
+
+// --- Escrow bottle ------------------------------------------------------------
+
+message BottleCipher {
+  optional bytes ciphertext = 1;
+  optional bytes auth_code = 2;
+  optional bytes iv = 3;
+}
+
+message OTBottle {
+  optional string peer_id = 1;
+  optional string bottle_id = 2;
+  optional bytes escrowed_signing_spki = 8;
+  optional bytes escrowed_encryption_spki = 9;
+  optional BottleCipher contents = 12;
+}
+
+message OTPrivateKey {
+  optional int32 key_type = 1;
+  optional bytes key_data = 2;
+}
+
+message OTInternalBottle {
+  optional OTPrivateKey signing = 3;
+  optional OTPrivateKey encryption = 4;
+}
+
+// --- CKKS --------------------------------------------------------------------
+
+// CKKSSerializedKey. The key is the AES-SIV key, unwrapped (64 bytes) for a TLK
+// recovered from a TLKShare, or 80 bytes wrapped in a class or item key record.
+message SerializedKey {
+  optional string uuid = 1;
+  optional string zone_name = 2;
+  optional string keyclass = 3;
+  optional bytes key = 4;
+}
+
+// --- OT.PairingMessage (KeychainCircle kPeerInfo payload) ---------------------
+
+enum SupportType {
+  Unknown = 0;
+  Supported = 1;
+  NotSupported = 2;
+}
+
+message SupportMessage {
+  optional SupportType supported = 1;
+}
+
+message ApplicantToSponsorRound2M1 {
+  optional string peer_id = 1;
+  optional bytes permanent_info = 2;
+  optional bytes permanent_info_sig = 3;
+  optional bytes stable_info = 4;
+  optional bytes stable_info_sig = 5;
+}
+
+message SponsorToApplicantRound2M2 {
+  optional bytes voucher = 1;
+  optional bytes voucher_signature = 2;
+}
+
+message PairingMessage {
+  optional uint64 epoch = 1;
+  optional ApplicantToSponsorRound2M1 prepare = 2;
+  optional SponsorToApplicantRound2M2 voucher = 3;
+  optional SupportMessage supports_octagon = 5;
+  optional SupportMessage supports_sos = 6;
+}

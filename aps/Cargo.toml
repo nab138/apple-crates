@@ -1,12 +1,13 @@
 [package]
 name = "aps"
+license = "MPL-2.0"
 version = "0.1.0"
 edition = "2024"
 description = "Apple Push Service device activation and courier connections"
 repository = "https://github.com/Dadoum/apple-crates"
-license = "LGPL-2.1-or-later"
 
 [dependencies]
+apple-certificates.workspace = true
 bytes = "1"
 plist.workspace = true
 plist-macros.workspace = true

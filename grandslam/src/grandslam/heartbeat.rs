@@ -1,7 +1,10 @@
 use super::account::AccountHTTPSession;
 use super::app::{AppToken, Token};
+use crate::bundle_information::BundleInformation;
+use crate::device::Device;
 use crate::http_session::{AppleError, parse_status};
 use crate::plist_request::dict_to_body;
+use crate::url_bag::{URLBag, URLBagError};
 use adi::proxy::{ADIError, ADIResult};
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
@@ -12,7 +15,7 @@ use reqwest::{Method, RequestBuilder, StatusCode};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct HeartbeatToken(String);
 
@@ -38,8 +41,8 @@ pub enum AuthenticatedRequestError {
     Apple(#[from] AppleError),
     #[error("Cannot generate Anisette headers: {0}")]
     Anisette(#[from] ADIError),
-    #[error("Invalid URL bag")]
-    InvalidURLBag,
+    #[error("Invalid URL bag: {0}")]
+    URLBag(#[from] URLBagError),
     #[error("Network error: {0}")]
     Network(#[from] reqwest::Error),
     #[error("Invalid server response: {0}")]
@@ -62,8 +65,8 @@ pub enum PostDataError {
     Apple(#[from] AppleError),
     #[error("Check-in returned HTTP {0}")]
     HttpStatus(StatusCode),
-    #[error("Invalid URL bag")]
-    InvalidURLBag,
+    #[error("Invalid URL bag: {0}")]
+    URLBag(#[from] URLBagError),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,7 +112,7 @@ struct TrustedDeviceList {
 }
 
 /// A device in the Apple Account's list. The wire names are `AATrustedDevice`'s.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TrustedDevice {
     pub id: Option<String>,
@@ -139,34 +142,49 @@ pub struct DeviceData {
     #[serde(rename = "ptkn")]
     pub push_token: Option<String>,
     pub services: Option<Vec<String>>,
-    #[serde(rename = "sn")]
-    pub serial_number: Option<String>,
 }
 
 #[derive(Clone)]
-pub struct HeartbeatHTTPSession<'lt, 'adi> {
-    pub http_session: AccountHTTPSession<'lt, 'adi>,
+pub struct HeartbeatHTTPSession<'adi> {
+    pub account_http_session: AccountHTTPSession<'adi>,
     pub token: Token<HeartbeatToken>,
 }
 
-impl<'lt, 'adi> HeartbeatHTTPSession<'lt, 'adi> {
-    pub fn new(http_session: AccountHTTPSession<'lt, 'adi>, token: Token<HeartbeatToken>) -> Self {
+impl<'adi> HeartbeatHTTPSession<'adi> {
+    pub fn new(
+        account_http_session: AccountHTTPSession<'adi>,
+        token: Token<HeartbeatToken>,
+    ) -> Self {
         Self {
-            http_session,
+            account_http_session,
             token,
         }
     }
 
-    pub fn simple_request_builder(&self, method: Method, url: &str) -> RequestBuilder {
-        self.http_session.simple_request_builder(method, url)
+    pub fn device(&self) -> &Device {
+        self.account_http_session.device()
+    }
+
+    pub fn application_information(&self) -> &BundleInformation {
+        self.account_http_session.application_information()
+    }
+
+    pub fn url_bag(&self) -> &URLBag {
+        self.account_http_session.url_bag()
+    }
+
+    pub fn http_request_builder(&self, method: Method, url: &str) -> RequestBuilder {
+        self.account_http_session.http_request_builder(method, url)
     }
 
     pub fn anisette_request_builder(&self, method: Method, url: &str) -> ADIResult<RequestBuilder> {
-        self.http_session.anisette_request_builder(method, url)
+        self.account_http_session
+            .anisette_request_builder(method, url)
     }
 
     pub fn account_request_builder(&self, method: Method, url: &str) -> ADIResult<RequestBuilder> {
-        self.http_session.account_request_builder(method, url)
+        self.account_http_session
+            .account_request_builder(method, url)
     }
 
     pub fn heartbeat_request_builder(
@@ -179,33 +197,25 @@ impl<'lt, 'adi> HeartbeatHTTPSession<'lt, 'adi> {
                 .to_utc()
                 .to_rfc3339_opts(SecondsFormat::Secs, true);
 
-            let timezone = iana_time_zone::get_timezone().unwrap_or_else(|_| "UTC".to_string());
-            let locale = sys_locale::get_locale().unwrap_or_else(|| String::from("en-US"));
-            let apple_locale = locale.replace('-', "_");
+            let locale = &self.device().locale;
 
             builder
-                .header("Accept-Language", locale)
+                .header("Accept-Language", locale.language.replace('_', "-"))
                 .header(
                     "X-Apple-HB-Token",
                     BASE64_STANDARD.encode(format!(
                         "{}:{}",
-                        self.http_session.alt_dsid.0, self.token.token.0
+                        self.account_http_session.alt_dsid.0, self.token.token.0
                     )),
                 )
-                .header("X-Apple-Locale", apple_locale)
+                .header("X-Apple-Locale", &locale.language)
                 .header("X-Apple-I-Client-Time", client_time)
-                .header("X-Apple-I-TimeZone", timezone)
+                .header("X-Apple-I-TimeZone", &locale.time_zone)
         })
     }
 
     pub async fn fetch_user_info(&self) -> AuthenticatedRequestResult<Dictionary> {
-        let url = self
-            .http_session
-            .http_session
-            .url_bag()
-            .get("fetchUserInfo")
-            .and_then(Value::as_string)
-            .ok_or(AuthenticatedRequestError::InvalidURLBag)?;
+        let url = self.url_bag().url("fetchUserInfo")?;
 
         let response = self
             .heartbeat_request_builder(Method::GET, url)?
@@ -224,18 +234,11 @@ impl<'lt, 'adi> HeartbeatHTTPSession<'lt, 'adi> {
 
     /// The devices the Apple Account trusts, as AppleAccount's `AADeviceList` requests them.
     pub async fn fetch_trusted_devices(&self) -> AuthenticatedRequestResult<Vec<TrustedDevice>> {
-        let url_bag = self.http_session.http_session.url_bag();
-        let url = ["trustedDevices", "deviceListUrl"]
-            .into_iter()
-            .find_map(|key| url_bag.get(key).and_then(Value::as_string))
-            .ok_or(AuthenticatedRequestError::InvalidURLBag);
-        if url.is_err() {
-            log::debug!(
-                "No device list URL in the URL bag; keys: {}",
-                url_bag.keys().cloned().collect::<Vec<_>>().join(", ")
-            );
-        }
-        let url = url?;
+        // I don't know which of the two keys Apple uses for this, so I try both.
+        let url = self
+            .url_bag()
+            .url("trustedDevices")
+            .or_else(|_| self.url_bag().url("deviceListUrl"))?;
 
         let response = self
             .heartbeat_request_builder(Method::GET, url)?
@@ -260,13 +263,7 @@ impl<'lt, 'adi> HeartbeatHTTPSession<'lt, 'adi> {
     /// Check-in succeeds on HTTP 200; AuthKitWin does not interpret its response body.
     pub async fn post_data(&self, device_data: DeviceData) -> Result<(), PostDataError> {
         let post_data = plist::to_value(&device_data).map_err(PostDataError::Serialization)?;
-        let post_data_url = self
-            .http_session
-            .http_session
-            .url_bag()
-            .get("postData")
-            .and_then(Value::as_string)
-            .ok_or(PostDataError::InvalidURLBag)?;
+        let post_data_url = self.url_bag().url("postData")?;
 
         let request = dict! {
             "Request": post_data,

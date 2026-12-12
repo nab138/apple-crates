@@ -1,16 +1,48 @@
 [package]
 name = "icloud"
+license = "MPL-2.0"
 version = "0.1.0"
 edition = "2024"
 
 [dependencies]
 adi.workspace = true
 grandslam.workspace = true
+cloudkit.workspace = true
+contacts-data.workspace = true
+pcs = { workspace = true, optional = true }
 plist.workspace = true
 plist-macros.workspace = true
 reqwest.workspace = true
 thiserror.workspace = true
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
 uuid = { version = "1.19", features = ["v4"] }
 roxmltree = "0.20"
+sha2.workspace = true
+aes = { workspace = true, optional = true }
+aes-gcm = { workspace = true, optional = true }
+cbc = { workspace = true, optional = true }
+srp = { version = "0.7.0-rc.1", optional = true }
+base64 = { version = "0.22.1", optional = true }
+rand = { version = "0.9.2", optional = true }
+pbkdf2 = { workspace = true, optional = true }
+hmac = { workspace = true, optional = true }
+hex = { version = "0.4.3", optional = true }
+zeroize = { version = "1", optional = true }
+
+[features]
+# Drive/PCS key recovery and name decryption. `pcs` is SSPL-1.0, so enabling this
+# makes the resulting binary SSPL-1.0.
+pcs = ["dep:pcs"]
+# Experimental iCloud Keychain / Stingray escrow recovery.
+escrow = [
+    "dep:aes",
+    "dep:aes-gcm",
+    "dep:cbc",
+    "dep:srp",
+    "dep:base64",
+    "dep:rand",
+    "dep:pbkdf2",
+    "dep:hmac",
+    "dep:hex",
+    "dep:zeroize",
+]

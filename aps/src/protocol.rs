@@ -64,7 +64,7 @@ pub(crate) enum Message<'lt> {
     Connect {
         previous: Option<&'lt PushToken>,
         certificate: &'lt [u8],
-        nonce: &'lt [u8; 17],
+        nonce: &'lt [u8],
         signature: &'lt [u8],
     },
     Filter {

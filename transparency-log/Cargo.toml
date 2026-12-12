@@ -1,0 +1,22 @@
+[package]
+name = "transparency-log"
+license = "MPL-2.0"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+plist.workspace = true
+quick-protobuf.workspace = true
+reqwest.workspace = true
+thiserror.workspace = true
+serde = { version = "1", features = ["derive"] }
+sha2.workspace = true
+hex = "0.4.3"
+p256 = { version = "0.13", features = ["ecdsa", "pkcs8"] }
+uuid = { version = "1.19", features = ["v4"] }
+
+[dev-dependencies]
+apple-certificates.workspace = true
+sha2.workspace = true
+hex = "0.4.3"
+tokio.workspace = true

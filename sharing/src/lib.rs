@@ -26,10 +26,10 @@
 //! use grandslam::http_session::AnisetteHTTPSession;
 //! use sharing::{SharingSession, SharingToken};
 //!
-//! async fn sharing_session<'a, 'b>(
+//! async fn sharing_session<'adi>(
 //!     auth: &AuthKitProxy<'_>,
-//!     http: AnisetteHTTPSession<'a, 'b>,
-//! ) -> Result<SharingSession<'a, 'b>, LoadAppTokenError> {
+//!     http: AnisetteHTTPSession<'adi>,
+//! ) -> Result<SharingSession<'adi>, LoadAppTokenError> {
 //!     let credentials = auth.load_app_token::<SharingToken>().await?;
 //!     let account = AccountHTTPSession::new(http, credentials.alt_dsid);
 //!     Ok(SharingSession::new(account, credentials.app_token))
@@ -42,7 +42,6 @@ use adi::proxy::ADIResult;
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
 use grandslam::{AccountHTTPSession, AppHTTPSession, AppToken, Token};
-use plist::Value;
 use reqwest::{Method, RequestBuilder};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -59,8 +58,8 @@ pub enum SharingError {
     Network(#[from] reqwest::Error),
     #[error("Failed to perform the demanded action: {0}")]
     Parsing(#[from] serde_json::Error),
-    #[error("The GrandSlam URL bag has no `{0}` endpoint")]
-    MissingEndpoint(&'static str),
+    #[error("Invalid URL bag: {0}")]
+    URLBag(#[from] grandslam::url_bag::URLBagError),
     #[error("Failed to perform the demanded action: {body} ({status})")]
     Server {
         status: reqwest::StatusCode,
@@ -130,27 +129,27 @@ macro_rules! impl_sharing_request {
 }
 pub(crate) use impl_sharing_request;
 
-pub struct SharingSession<'a, 'b> {
-    pub http_session: AppHTTPSession<'a, 'b, SharingToken>,
+pub struct SharingSession<'adi> {
+    pub app_http_session: AppHTTPSession<'adi, SharingToken>,
 }
 
-impl<'a, 'b> SharingSession<'a, 'b> {
-    pub fn new(http_session: AccountHTTPSession<'a, 'b>, token: Token<SharingToken>) -> Self {
+impl<'adi> SharingSession<'adi> {
+    pub fn new(account_http_session: AccountHTTPSession<'adi>, token: Token<SharingToken>) -> Self {
         Self {
-            http_session: AppHTTPSession::new(http_session, token),
+            app_http_session: AppHTTPSession::new(account_http_session, token),
         }
     }
 
-    pub fn simple_request_builder(&self, method: Method, url: &str) -> RequestBuilder {
-        self.http_session.simple_request_builder(method, url)
+    pub fn http_request_builder(&self, method: Method, url: &str) -> RequestBuilder {
+        self.app_http_session.http_request_builder(method, url)
     }
 
     pub fn anisette_request_builder(&self, method: Method, url: &str) -> ADIResult<RequestBuilder> {
-        self.http_session.anisette_request_builder(method, url)
+        self.app_http_session.anisette_request_builder(method, url)
     }
 
     pub fn account_request_builder(&self, method: Method, url: &str) -> ADIResult<RequestBuilder> {
-        self.http_session.account_request_builder(method, url)
+        self.app_http_session.account_request_builder(method, url)
     }
 
     /// What `-[SDAppleIDMutableURLRequest initWithURL:gsToken:fetchType:]` sets:
@@ -168,8 +167,8 @@ impl<'a, 'b> SharingSession<'a, 'b> {
     /// `base64("<altDSID>:<token>")`, as captured from macOS sharingd. The raw
     /// service token alone is rejected with "Invalid GsToken".
     fn gs_token_header(&self) -> String {
-        let alt_dsid: &str = self.http_session.http_session.alt_dsid.as_ref();
-        let token = self.http_session.token.token.as_ref();
+        let alt_dsid: &str = self.app_http_session.account_http_session.alt_dsid.as_ref();
+        let token = self.app_http_session.token.token.as_ref();
         BASE64_STANDARD.encode(format!("{alt_dsid}:{token}"))
     }
 
@@ -177,14 +176,7 @@ impl<'a, 'b> SharingSession<'a, 'b> {
         &self,
         request: &T,
     ) -> Result<T::Response, SharingError> {
-        let url = self
-            .http_session
-            .http_session
-            .http_session
-            .url_bag()
-            .get(T::BAG_KEY)
-            .and_then(Value::as_string)
-            .ok_or(SharingError::MissingEndpoint(T::BAG_KEY))?;
+        let url = self.app_http_session.url_bag().url(T::BAG_KEY)?;
         let body = serde_json::to_vec(request).expect("Serialization should never fail.");
 
         let response = self

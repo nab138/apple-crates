@@ -115,7 +115,7 @@ pub struct AppleIdentity {
 
 const FETCH_ATTEMPTS: u32 = 10;
 
-impl SharingSession<'_, '_> {
+impl SharingSession<'_> {
     /// Generate a key and CSR, create the certificate, wait as told, then fetch
     /// it. `sleep` is the caller's timer (for example `tokio::time::sleep`).
     pub async fn request_identity<S, F>(

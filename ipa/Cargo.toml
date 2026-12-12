@@ -1,0 +1,34 @@
+[package]
+name = "ipa"
+license = "MPL-2.0"
+version = "0.1.0"
+description = "Read, patch, sign and repack IPA files, and inject tweaks into them"
+edition = "2024"
+repository = "https://github.com/Dadoum/apple-crates"
+
+[dependencies]
+apple-codesign-quick.workspace = true
+macho.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "rt"] }
+
+ar = "0.9.0"
+# The stream reader is how I refuse absurdly nested plists from IPAs; its API may change in minor releases.
+plist = { version = "~1.10", features = ["enable_unstable_features_that_may_break_with_minor_version_bumps"] }
+async_zip = { version = "0.0.18", features = ["deflate", "tokio", "tokio-fs"] }
+crc32fast = "1.5"
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
+futures = "0.3"
+futures-lite = "2"
+image = { version = "0.25", default-features = false, features = ["png"] }
+log = "0.4"
+lzma-rs = "0.3.0"
+rayon = "1"
+ruzstd = "0.9.1"
+serde = { version = "1", features = ["derive"] }
+tar = "0.4.46"
+tempfile = "3"
+walkdir = "2.5"
+
+[dev-dependencies]
+toml = "0.8"

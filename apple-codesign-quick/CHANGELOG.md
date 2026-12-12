@@ -3,8 +3,9 @@
 ## Unreleased
 
 The public API is source-compatible: everything re-exported from `lib.rs`, the public modules with
-their pub fields and methods, and the CLI arguments are unchanged. The only API change is two new
-functions, listed under "Added".
+their pub fields and methods, and the CLI arguments still exist and behave as before, except as listed
+under "Changed". The new signing API is listed under "Added", and the API it replaces under
+"Deprecated".
 
 ### Fixed
 
@@ -89,6 +90,75 @@ functions, listed under "Added".
   They return `Ok(None)` for an unsigned binary or a signature without entitlements, and `Err` for a
   malformed Mach-O or signature. This is for Super Sideloader's fallback when an IPA has no
   `embedded.mobileprovision`: `read_macho_entitlements(&app.join(executable))`.
+- `find_macho_entitlements_xml(path, data) -> Result<Option<&[u8]>>`, also re-exported from the
+  crate root. It picks the slice and blob as `parse_macho_entitlements` does, but returns the XML
+  unparsed. That way Super Sideloader can check its depth before `plist` recurses through it.
+  `parse_macho_entitlements` is now built on it.
+
+### Added: a signing API over parsed bundles and binaries
+
+- `MachOSigner` signs a parsed `macho::MachO` in place. It is filled in completely: a
+  `SigningIdentity`, the identifier, entitlements, `Requirements` and a `Container`.
+- `SigningIdentity::AdHoc` writes no team, with `teamOffset` 0 as Apple does.
+  `SigningIdentity::Certificate` holds a `CertificateIdentity`, whose `TeamID` comes from its
+  `CmsSigner`, so the two can't disagree.
+- `CmsSigner::team_id` is a new provided method, `None` by default. `RustCryptoCmsSigner` returns its
+  certificate's organisational unit. A signer without a team can't become a `CertificateIdentity`
+  (`CodeSignError::MissingTeamID`).
+- `Container::Standalone` for a loose binary, `Container::Bundle` for a bundle's executable, which
+  also seals its Info.plist and CodeResources.
+- `Requirements`, an empty requirement set by default. `Requirements::from_blob` takes one compiled
+  elsewhere.
+- `Bundle` is a tree now:
+  - `nested()` opens the bundles inside, on first call, and keeps them;
+  - `executable_mut()` parses the executable, on first call, and keeps it until signing writes it
+    back, so an edit and its signature share one parse and one write;
+  - `bundle_identifiers()` lists every bundle in the tree by relative path, with its identifier;
+  - `identifier()`, `executable_path()` and `info()` read what opening checked.
+- `BundleSigner { identity, bundles }` signs a `Bundle` and everything in it. Each bundle's
+  `BundleInputs` (entitlements, profile) are looked up by path from the root, `""` for the root
+  itself. A bundle left out gets no entitlements and no profile. Signing is refused before anything
+  is written for a path that isn't a bundle (`UnknownBundle`), or for a profile with an ad-hoc
+  identity (`ProfileWithAdHocSignature`).
+- Signing a whole app with `BundleSigner` gives the same files, byte for byte, as `sign_bundle`
+  given the same team and inputs. This was checked with a fixed CMS signer on ESign, Pomelo (nine
+  bundles) and Minecraft, against both this version and the previous one.
+
+### Deprecated
+
+`BundleSigningSettings`, `MachOSigningConfig`, `sign_bundle`, `sign_macho_file`, `sign_macho_data`,
+`Bundle::sign`, `Bundle::bundle_identifier` and `Bundle::executable_name`. They are wrappers over the
+new API, and their output hasn't changed: they still write their explicit team ID, even for an
+ad-hoc signature. The CLI still uses them, to keep `--team-id`.
+
+### Changed
+
+- `Bundle::open` now requires `CFBundleIdentifier` and a `CFBundleExecutable` that stays inside the
+  bundle, and returns the error that signing used to return later (`MissingInfoString`,
+  `InvalidBundlePath`). Nested directories that fail this are still sealed as plain files, except
+  for an executable leading out of the bundle, which is still an error.
+- `Bundle` no longer derives `Debug`; its `Debug` shows the path, identifier and executable name.
+
+### Moved to the `macho` crate
+
+Mach-O parsing and signature placement (the old `macho/fat.rs` and `macho/thin.rs`) now live in the
+new `macho` crate of this workspace. They report `macho::Error`, without a path. This crate adds the
+path back, so its error messages are the same as before. Signing parses each file once with
+`MachO::parse` and signs its slices in parallel. Ad-hoc signing 76 real Mach-O files from several
+IPAs, five of them fat, gives byte-identical output before and after the move. The move also
+changes behaviour for files that are unusual or hostile:
+
+- `FAT_MAGIC_64` files are read and signed, keeping their 64-bit layout. They used to be refused
+  with "64-bit fat Mach-O headers are not supported yet".
+- Fat files with more than 16 architectures are refused. Parsing copies each slice, and a hostile
+  file could point thousands of architectures at one large slice.
+- A Mach-O with two `LC_CODE_SIGNATURE` commands is refused. The last one used to win.
+- A signature superblob's blobs must lie within its own declared length. A superblob claiming more
+  than the space it has used to be read past that length.
+- `macho` also reads and edits load commands: `dependencies()`, `rpaths()`, `encryption()`
+  (`cryptid`), and `edit_load_commands`, which adds dependencies and rpaths and renames dependencies
+  in one rebuild. It keeps `LC_CODE_SIGNATURE` last and the space it needs free, and reports
+  `HeaderFull` when the header padding can't hold the result.
 
 ### Internal changes
 
@@ -96,8 +166,8 @@ functions, listed under "Added".
   - `bundle.rs` holds the signing flow and nested-bundle discovery;
   - `bundle/code_resources.rs` holds the `CodeResources` maps, rules and file hashing;
   - `macho.rs` holds the public entry points;
-  - `macho/thin.rs` holds the load commands and signature placement;
-  - `macho/fat.rs` holds fat headers;
+  - the load commands and signature placement, and fat headers, are in the `macho` crate since
+    (see "Moved to the `macho` crate");
   - `signature.rs` holds the CodeDirectory and superblob;
   - `signature/entitlements.rs` holds the XML/DER entitlements and exec-segment flags.
 - Removed duplication:
@@ -265,6 +335,5 @@ decide, and to pass on to the people outside who use the crate.
      an Info.plist or embedded entitlements with about 100k nested arrays overflows the stack.
      This was already true of `Bundle::open`; `read_macho_entitlements` inherits it. A fix would
      need a depth limit upstream, or a pre-scan before parsing;
-   - support `FAT_MAGIC_64`, for both reading and signing;
    - seal symbolic links the way Apple does (`files2` entry `{symlink = target}`) instead of skipping
      them. The current behaviour is unchanged: they are left unsealed.

@@ -1,0 +1,3 @@
+# adid-xpc
+
+Contact the adid daemon to retrieve the data.

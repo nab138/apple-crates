@@ -34,6 +34,7 @@ pub struct RustCryptoCmsSigner {
     signer_certificate: Certificate,
     certificate_chain: Vec<Certificate>,
     signing_time: Option<SystemTime>,
+    team_id: Option<String>,
 }
 
 impl RustCryptoCmsSigner {
@@ -44,6 +45,7 @@ impl RustCryptoCmsSigner {
     ) -> Self {
         RustCryptoCmsSigner {
             signing_key: RsaSha256SigningKey::new(private_key),
+            team_id: organizational_unit(&signer_certificate),
             signer_certificate,
             certificate_chain,
             signing_time: Some(SystemTime::now()),
@@ -107,7 +109,35 @@ impl RustCryptoCmsSigner {
     }
 }
 
+/// The subject's organisational unit, where Apple puts the team identifier.
+fn organizational_unit(certificate: &Certificate) -> Option<String> {
+    certificate
+        .tbs_certificate
+        .subject
+        .0
+        .iter()
+        .flat_map(|name| name.0.iter())
+        .find(|attribute| attribute.oid == const_oid::db::rfc4519::OU)
+        .and_then(|attribute| {
+            attribute
+                .value
+                .decode_as::<der::asn1::Utf8StringRef<'_>>()
+                .map(|value| value.to_string())
+                .or_else(|_| {
+                    attribute
+                        .value
+                        .decode_as::<der::asn1::PrintableStringRef<'_>>()
+                        .map(|value| value.to_string())
+                })
+                .ok()
+        })
+}
+
 impl CmsSigner for RustCryptoCmsSigner {
+    fn team_id(&self) -> Option<&str> {
+        self.team_id.as_deref()
+    }
+
     fn sign(&self, request: CmsSigningRequest<'_>) -> Result<Vec<u8>> {
         // Apple signs the first CodeDirectory, which is the SHA-1 one, with a SHA-256 digest.
         let primary_code_directory = request.code_directories.first().ok_or_else(|| {
@@ -425,6 +455,13 @@ mod tests {
                 0x30, 0x1d, 0x06, 0x05, 0x2b, 0x0e, 0x03, 0x02, 0x1a, 0x04, 0x14
             ]
         );
+    }
+
+    #[test]
+    fn team_ids_come_from_the_organizational_unit() {
+        // Apple's intermediate has OU=G3 where a developer certificate has its team.
+        let wwdr = Certificate::from_der(APPLE_WWDR_G3_CERTIFICATE_DER).unwrap();
+        assert_eq!(organizational_unit(&wwdr).as_deref(), Some("G3"));
     }
 
     #[test]

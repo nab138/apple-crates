@@ -215,9 +215,11 @@ pub fn decide_with(
 /// record is answered. That must never gate a transfer; it only keeps this
 /// machine out of an honest stranger's share sheet, as Apple's mode does.
 ///
-/// FAILS OPEN: a missing, malformed or expired record is accepted, because
-/// "we could not tell who this is" must not become "hide from a device we
-/// have never measured". The `/Ask` gate refuses the transfer either way.
+/// FAILS CLOSED: a sender with no record, or one Apple did not sign or that has
+/// expired, does not see us. It used to be let through, and every device that
+/// showed no valid record then tiled this machine and was turned away at
+/// `/Ask`. Nobody who could send is hidden by this: [`decide`] refuses the
+/// same senders for the same reasons.
 pub fn decide_discovery(record: Option<&[u8]>, book: &ContactBook, now: SystemTime) -> Outcome {
     decide_discovery_with(&apple::Anchors::apple(), record, book, now)
 }
@@ -229,18 +231,18 @@ pub fn decide_discovery_with(
     book: &ContactBook,
     now: SystemTime,
 ) -> Outcome {
-    let Some(record) = record.filter(|r| !r.is_empty()) else {
-        return Outcome::Accept;
-    };
-    match apple::verify_record_at(record, now, anchors) {
-        Ok(info) if !info.is_expired_at(now) => {
-            if book.knows(&info) {
-                Outcome::Accept
-            } else {
-                Outcome::Unknown
+    match record.filter(|record| !record.is_empty()) {
+        None => Outcome::NoRecord,
+        Some(record) => match apple::verify_record_at(record, now, anchors) {
+            Ok(info) if !info.is_expired_at(now) => {
+                if book.knows(&info) {
+                    Outcome::Accept
+                } else {
+                    Outcome::Unknown
+                }
             }
-        }
-        _ => Outcome::Accept,
+            _ => Outcome::BadRecord,
+        },
     }
 }
 
@@ -290,7 +292,7 @@ mod tests {
     }
 
     #[test]
-    fn no_record_is_refused_but_still_discoverable() {
+    fn no_record_is_refused_and_not_discoverable() {
         let book = ContactBook::from_entries(["a@b.c"], None);
         assert_eq!(
             decide(None, &[], &book, SystemTime::now()),
@@ -298,17 +300,21 @@ mod tests {
         );
         assert_eq!(
             decide_discovery(None, &book, SystemTime::now()),
-            Outcome::Accept
+            Outcome::NoRecord
+        );
+        assert_eq!(
+            decide_discovery(Some(b""), &book, SystemTime::now()),
+            Outcome::NoRecord
         );
         // A record that is not signed by Apple is refused for a transfer and
-        // does not hide us from discovery.
+        // keeps its sender from seeing us.
         assert_eq!(
             decide(Some(b"junk"), &[], &book, SystemTime::now()),
             Outcome::BadRecord
         );
         assert_eq!(
             decide_discovery(Some(b"junk"), &book, SystemTime::now()),
-            Outcome::Accept
+            Outcome::BadRecord
         );
     }
 }

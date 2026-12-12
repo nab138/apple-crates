@@ -1,7 +1,9 @@
 use super::{Page, PagedDocumentLinks, Relationship, ResourceIdentifier, null_as_default};
 use serde::{Deserialize, Serialize};
 
+// Apple adds capabilities, and so will this list.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum CapabilityType {
     #[serde(rename = "ICLOUD")]
     ICloud,
@@ -59,6 +61,8 @@ pub enum CapabilityType {
     UserManagement,
     #[serde(rename = "APPLE_ID_AUTH")]
     AppleIDAuth,
+    #[serde(rename = "INCREASED_MEMORY_LIMIT")]
+    IncreasedMemoryLimit,
     /// Apple accepts more than it documents, such as `WIFI_AWARE`.
     #[serde(untagged)]
     Other(String),
@@ -477,5 +481,17 @@ mod tests {
             bundle_id_capability_id: String::from("8T4D9KSP2Q_ICLOUD"),
         };
         assert_eq!(request.path(), "bundleIdCapabilities/8T4D9KSP2Q_ICLOUD");
+    }
+
+    #[test]
+    fn increased_memory_limit_has_its_own_name() {
+        assert_eq!(
+            serde_json::to_string(&CapabilityType::IncreasedMemoryLimit).unwrap(),
+            r#""INCREASED_MEMORY_LIMIT""#
+        );
+        assert_eq!(
+            serde_json::from_str::<CapabilityType>(r#""INCREASED_MEMORY_LIMIT""#).unwrap(),
+            CapabilityType::IncreasedMemoryLimit
+        );
     }
 }

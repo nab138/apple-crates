@@ -1,23 +1,45 @@
 [workspace]
 resolver = "2"
-members = ["airdrop", "adi", "adid-proxy", "sharing", "android-coreadi", "aps", "grandslam", "apple-codesign-quick", "elf-loader", "fairplay", "icloud", "itunes", "library-coreadi", "macos-catalog", "plist-macros", "super-sideloader", "xcode"]
+members = ["airdrop", "cloudkit", "pcs", "apple-certificates", "adi", "adid-xpc", "sharing", "android-coreadi", "aps", "grandslam", "apple-codesign-quick", "elf-loader", "fairplay", "firmware-catalog", "icloud", "contacts-data", "ids", "ios-catalog", "ipa", "kcjoining", "kernel-collection", "kernelcache-unlink", "kernelcache-mix", "itunes", "library-coreadi", "macho", "macos-catalog", "octagon", "plist-macros", "provisioning", "remote-zip", "restore", "apfs-patch", "restore-seal-patch", "transparency-log", "xcode"]
 
 [workspace.dependencies]
 adi = { path = "adi" }
+apple-certificates = { path = "apple-certificates" }
+apple-codesign-quick = { path = "apple-codesign-quick" }
 airdrop = { path = "airdrop" }
-adid-proxy = { path = "adid-proxy" }
+adid-xpc = { path = "adid-xpc" }
 android-coreadi = { path = "android-coreadi" }
 aps = { path = "aps" }
 elf-loader = { path = "elf-loader" }
+firmware-catalog = { path = "firmware-catalog" }
 grandslam = { path = "grandslam" }
 icloud = { path = "icloud" }
+contacts-data = { path = "contacts-data" }
+cloudkit = { path = "cloudkit" }
+pcs = { path = "pcs" }
+ids = { path = "ids" }
+ios-catalog = { path = "ios-catalog" }
+ipa = { path = "ipa" }
+kcjoining = { path = "kcjoining" }
+kernel-collection = { path = "kernel-collection" }
+kernelcache-unlink = { path = "kernelcache-unlink" }
+kernelcache-mix = { path = "kernelcache-mix" }
 itunes = { path = "itunes" }
 library-coreadi = { path = "library-coreadi" }
+macho = { path = "macho" }
 macos-catalog = { path = "macos-catalog" }
+octagon = { path = "octagon" }
 plist-macros = { path = "plist-macros" }
+provisioning = { path = "provisioning" }
+remote-zip = { path = "remote-zip" }
+restore = { path = "restore" }
+apfs-patch = { path = "apfs-patch" }
+restore-seal-patch = { path = "restore-seal-patch" }
+transparency-log = { path = "transparency-log" }
 xcode = { path = "xcode" }
 
 plist = "1"
+quick-protobuf = "0.8"
 reqwest = { version = "0.13", features = ["rustls", "query", "gzip"] }
 thiserror = "2"
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros"] }

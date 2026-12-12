@@ -1,12 +1,17 @@
-// Drive records, PCS key recovery and MMCS downloads are not implemented yet.
+// `drive` is the filesystem-shaped abstraction the Linux frontends (FUSE, KIO,
+// sync) build on, over the `cloudkit` crate and, with the `pcs` feature (SSPL-1.0),
+// the `pcs` crate. `escrow` (behind the `escrow` feature) recovers the PCS keys.
 
 mod account;
-mod cloudkit;
+mod bundle;
 mod contacts;
+mod drive;
+#[cfg(feature = "escrow")]
+mod escrow;
 
 pub use account::*;
-pub use cloudkit::*;
+pub use bundle::*;
 pub use contacts::*;
-
-mod vcard;
-pub use vcard::*;
+pub use drive::*;
+#[cfg(feature = "escrow")]
+pub use escrow::*;

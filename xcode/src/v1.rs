@@ -1,8 +1,7 @@
-use crate::{TeamID, XCODE_VERSION, XcodeError, XcodeSession, XcodeToken};
+use crate::{TeamID, XCODE_VERSION, XcodeError, XcodeSession};
 use adi::proxy::ADIResult;
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
-use grandslam::AppToken;
 use reqwest::{Method, RequestBuilder, Url};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::borrow::Cow;
@@ -148,21 +147,23 @@ fn base64_content<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>,
         .map_err(serde::de::Error::custom)
 }
 
-impl XcodeSession<'_, '_> {
+impl XcodeSession<'_> {
     fn developer_api_request_builder(
         &self,
         method: Method,
         url: &str,
     ) -> ADIResult<RequestBuilder> {
-        let locale = sys_locale::get_locale().unwrap_or_else(|| String::from("en-US"));
+        let locale = self
+            .app_http_session
+            .device()
+            .locale
+            .language
+            .replace('_', "-");
 
         Ok(self
-            .account_request_builder(method, url)?
-            .header("Accept", CONTENT_TYPE)
+            .app_http_session
+            .app_request_builder_with_content_type(method, url, CONTENT_TYPE)?
             .header("Accept-Language", locale)
-            .header("Content-Type", CONTENT_TYPE)
-            .header("X-Apple-App-Info", XcodeToken::APP_TOKEN_IDENTIFIER)
-            .header("X-Apple-GS-Token", self.http_session.token.token.as_ref())
             .header("X-Xcode-Version", XCODE_VERSION))
     }
 

@@ -206,6 +206,10 @@ pub struct Settings {
     pub max_receive_percent: u64,
     pub min_free_bytes: u64,
     pub limits: ConnLimits,
+    /// Serve only the connections that arrive on this interface. A listener on
+    /// the wildcard address is reachable from every network the machine is on;
+    /// AirDrop peers only ever come over the AWDL link.
+    pub interface: Option<String>,
 }
 
 impl Settings {
@@ -215,7 +219,21 @@ impl Settings {
             max_receive_percent: 90,
             min_free_bytes: MIN_FREE_BYTES,
             limits: ConnLimits::default(),
+            interface: None,
         }
+    }
+}
+
+/// Whether `peer` reached us over `iface`. Only a link-local peer says which
+/// interface it is on, and AWDL carries nothing else; an IPv4 peer, a routable
+/// one or a link-local one on another link is somewhere else.
+fn arrived_on(peer: &SocketAddr, iface: &str) -> bool {
+    match peer {
+        SocketAddr::V6(peer) => {
+            peer.ip().is_unicast_link_local()
+                && crate::net::scope_id(iface).is_ok_and(|scope| scope == peer.scope_id())
+        }
+        SocketAddr::V4(_) => false,
     }
 }
 
@@ -552,6 +570,13 @@ impl Receiver {
                     continue;
                 }
             };
+            if let Some(iface) = &self.settings.interface
+                && !arrived_on(&peer, iface)
+            {
+                // Dropped before the handshake: nothing is read from it.
+                log::info!("connection from outside {iface} refused");
+                continue;
+            }
             // Linux does not pass the listener's O_NONBLOCK on; others may.
             let _ = sock.set_nonblocking(false);
             log::info!("connection from [{}]:{}", host(&peer), peer.port());
@@ -1004,7 +1029,8 @@ impl Conn<'_> {
     /// record is still answered. Acceptable for who sees a tile, NEVER for who
     /// may send, which is why the /Ask gate does the full certificate-bound
     /// check. Silence (401) rather than 403: a refusal would tell the stranger
-    /// the machine is there.
+    /// the machine is there. A sender that shows no record Apple signed gets the
+    /// same silence: it could not pass the /Ask gate either.
     fn discover(&mut self, io: &mut Io, req: &Request, body: &[u8]) -> io::Result<Flow> {
         if self.handler().visibility() == Visibility::Contacts {
             let record = safeplist::parse_dict(body).and_then(|d| {
@@ -1211,10 +1237,11 @@ impl Conn<'_> {
     }
 
     fn upload(&mut self, io: &mut Io, req: &Request) -> io::Result<Flow> {
-        // The Upload itself carries no validation record to judge: it rides on
-        // the connection whose Ask passed.
-        if self.handler().visibility() == Visibility::Contacts && self.asked.is_none() {
-            return self.reject(io, req, 403, "contacts-only upload has no accepted Ask");
+        // The Upload itself carries nothing to judge and nothing to show the user:
+        // it rides on the connection whose Ask was accepted, in every mode. Taken
+        // on its own it would skip the contacts check, and the user's answer.
+        if self.asked.is_none() {
+            return self.reject(io, req, 403, "upload has no accepted Ask");
         }
         let ctype = req.headers.get("Content-Type").unwrap_or_default();
         let ctype = ctype

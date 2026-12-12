@@ -1,0 +1,289 @@
+// Native CloudKit (CKD) protobuf messages. Field numbers were reverse-engineered
+// from CloudKitDaemon/CloudKit (`writeTo:`), checked against a live
+// iCloud-for-Windows capture of the CloudDocs container, and cross-checked with
+// rustpush's cloudkit.proto for the record, field value and asset messages. The
+// request shapes were confirmed byte for byte against served 200 responses.
+//
+// A zone or record identifier is not a flat string: every identifier is a
+// CKDPIdentifier { name, type } sub-message. Declare fields in numeric order:
+// the generated writer emits them in declaration order. Regenerate
+// src/cloudkit/proto.rs with the command in README.md.
+syntax = "proto2";
+
+// CKDPIdentifier. The type is the kind discriminant every identifier carries: a
+// record name is 1, a device id 2, a zone name 6, a user/owner id 7.
+message Identifier {
+  optional string name = 1;
+  optional int32 type = 2;
+}
+
+// A bare { name } wrapper: a record type, a record field's name, a query name.
+message Name {
+  optional string name = 1;
+}
+
+enum DatabaseType {
+  Public = 1;
+  Private = 2;
+  Shared = 3;
+}
+
+// CKDPRecordZoneIdentifier: a zone is (name, owner, database).
+message RecordZoneIdentifier {
+  optional Identifier zone = 1;
+  optional Identifier owner = 2;
+  optional DatabaseType database_type = 3;
+}
+
+// CKDPRecordIdentifier. Drive record names are stable handles such as
+// `directory/root`, `directory/<UUID>` (folders) and per-file ids (files).
+message RecordIdentifier {
+  optional Identifier name = 1;
+  optional RecordZoneIdentifier zone = 2;
+}
+
+// CKDPProtectionInfo: the PCS PCSShareProtection DER of a zone or record.
+message ProtectionInfo {
+  optional bytes data = 1;
+}
+
+// CKDPReference. The kind is 1 owning, 2 weak, 3 validating.
+message Reference {
+  optional int32 kind = 1;
+  optional RecordIdentifier record = 2;
+}
+
+// CKDPAsset: the MMCS handle of an asset-valued field. The content is fetched
+// separately; for CloudDocs it is PCS-encrypted (protection_info present).
+message Asset {
+  optional bytes signature = 2;
+  optional uint64 size = 4;
+  optional bytes download_token = 5;
+  optional string content_base_url = 8;
+  optional ProtectionInfo protection_info = 15;
+}
+
+// CKDPRecordFieldValue. Dates (field 6) are { double seconds } messages and are
+// not read; the Drive timestamps are signed_value. string_value is declared as
+// bytes so one non-UTF-8 value cannot fail a whole zone fetch; read it with
+// `RecordFieldValue::string`.
+message RecordFieldValue {
+  optional int32 type = 1;
+  optional bytes bytes_value = 2;
+  optional int64 signed_value = 4;
+  optional bytes string_value = 7;
+  optional Reference reference_value = 9;
+  optional Asset asset_value = 10;
+  optional bool is_encrypted = 13;
+}
+
+message RecordField {
+  optional Name identifier = 1;
+  optional RecordFieldValue value = 2;
+}
+
+// CKDPRecord. Field values are PCS-encrypted; the identities, types, folder
+// structure, sizes, timestamps and asset handles are plaintext.
+message Record {
+  optional RecordIdentifier record_identifier = 2;
+  optional Name type = 3;
+  repeated RecordField record_field = 7;
+  optional ProtectionInfo protection_info = 13;
+}
+
+// --- Requests --------------------------------------------------------------------
+
+// `zone/retrieve` (op 201). Field 2 is a constant zero the daemon sends.
+message ZoneRetrieveRequest {
+  optional RecordZoneIdentifier zone = 1;
+  optional int32 unknown = 2;
+}
+
+// CKDPAssetsToDownload: `{ 1: 1 }` in the capture asks for every asset.
+message AssetsToDownload {
+  optional bool all_assets = 1;
+}
+
+// `record/retrieve` (op 211). Setting assets_to_download makes the response carry
+// the MMCS download handles for any asset-valued fields.
+message RecordRetrieveRequest {
+  optional RecordIdentifier record = 1;
+  optional AssetsToDownload assets_to_download = 6;
+}
+
+// An opaque cursor the daemon sends: `{ 1: fixed64 0 }`.
+message QueryCursor {
+  optional fixed64 value = 1;
+}
+
+message QueryParameter {
+  optional Name name = 1;
+  optional RecordFieldValue value = 2;
+  optional QueryCursor cursor = 3;
+  optional int32 unknown = 4;
+}
+
+message Query {
+  optional Name type = 1;
+  repeated QueryParameter parameters = 2;
+}
+
+// `query/retrieve` (op 220). The ListRecordsInFolder query enumerates the child
+// records of a folder.
+message QueryRetrieveRequest {
+  optional Query query = 1;
+  optional RecordZoneIdentifier zone = 4;
+}
+
+// `record/sync` (op 213): a zone's record changes from a continuation token.
+message RecordRetrieveChangesRequest {
+  optional bytes sync_continuation_token = 1;
+  optional RecordZoneIdentifier zone = 2;
+  optional int32 max_changes = 4;
+}
+
+enum ApnsEnv {
+  Development = 1;
+  Production = 2;
+}
+
+// CKDPTokenRegistrationBody: the `pushRegister` body (op 800).
+message TokenRegistrationBody {
+  optional bytes token = 1;
+  optional string bundle_identifier = 2;
+  optional ApnsEnv apns_env = 3;
+}
+
+// CKDPCodeFunctionInvokeRequest: a CloudKit server-function call, how Octagon
+// reaches Cuttlefish. The numbers are read from the `writeTo:` ivar-offset
+// globals (the __objc_ivar table is NOT in declaration order).
+message CodeFunctionInvokeRequest {
+  optional string service_name = 1;
+  optional string function_name = 2;
+  optional bytes serialized_parameters = 3;
+}
+
+// CKDPOperation: the per-operation descriptor. The type equals the body's field
+// number in RequestOperation.
+message Operation {
+  optional string operation_uuid = 1;
+  optional int32 type = 2;
+  optional bool last = 4;
+}
+
+message NamedHeader {
+  optional string name = 1;
+  optional string value = 2;
+}
+
+// The MMCS option headers the server needs to construct download requests.
+message AssetAuthorizeGetRequestOptions {
+  repeated NamedHeader headers = 1;
+  optional int32 unknown = 2;
+}
+
+// CKDPRequestOperationHeader: the device/app identity the server requires. The
+// auth token rides in the X-CloudKit-AuthToken HTTP header, so userToken(1) is
+// left empty. device_hardware_id is mandatory.
+message RequestOperationHeader {
+  optional string container = 2;
+  optional string bundle = 3;
+  optional string version = 4;
+  optional Identifier device_identifier = 7;
+  optional string software_version = 8;
+  optional string hardware_version = 9;
+  optional string library_name = 10;
+  optional string library_version = 11;
+  optional int32 device_protocol_version = 16;
+  optional string device_hardware_id = 22;
+  optional AssetAuthorizeGetRequestOptions asset_authorize_get_request_options = 30;
+}
+
+// CKDPRequestOperation: the envelope. Exactly one request body is set, keyed by
+// its high field number.
+message RequestOperation {
+  optional RequestOperationHeader header = 1;
+  optional Operation operation = 2;
+  optional ZoneRetrieveRequest zone_retrieve_request = 201;
+  optional RecordRetrieveRequest record_retrieve_request = 211;
+  optional RecordRetrieveChangesRequest record_retrieve_changes_request = 213;
+  optional QueryRetrieveRequest query_retrieve_request = 220;
+  optional TokenRegistrationBody token_registration_body = 800;
+  optional CodeFunctionInvokeRequest code_function_invoke_request = 1101;
+}
+
+// --- Responses -------------------------------------------------------------------
+
+message ResultDetail {
+  optional string message = 4;
+}
+
+// CKDPResult: the code is 1 for success and 3 for an error, with a message.
+message OperationResult {
+  optional int64 code = 1;
+  optional ResultDetail detail = 2;
+}
+
+message ZoneMetadata {
+  optional RecordZoneIdentifier zone = 1;
+  optional ProtectionInfo protection_info = 3;
+}
+
+message RecordZone {
+  optional ZoneMetadata metadata = 1;
+  optional RecordZoneIdentifier zone = 2;
+}
+
+message ZoneRetrieveResponse {
+  optional RecordZone zone = 1;
+}
+
+message RecordRetrieveResponse {
+  optional Record record = 1;
+}
+
+message QueryResult {
+  optional RecordIdentifier identifier = 1;
+  optional Record record = 4;
+}
+
+message QueryRetrieveResponse {
+  repeated QueryResult results = 1;
+}
+
+message RecordChange {
+  optional Record record = 5;
+}
+
+message RecordRetrieveChangesResponse {
+  repeated RecordChange changes = 1;
+  optional bytes sync_continuation_token = 2;
+}
+
+message CodeFunctionInvokeResponse {
+  optional bytes serialized_result = 1;
+}
+
+// CKDPResponseOperation. result is set on failure.
+message ResponseOperation {
+  optional OperationResult result = 3;
+  optional ZoneRetrieveResponse zone_retrieve_response = 201;
+  optional RecordRetrieveResponse record_retrieve_response = 211;
+  optional RecordRetrieveChangesResponse record_retrieve_changes_response = 213;
+  optional QueryRetrieveResponse query_retrieve_response = 220;
+  optional CodeFunctionInvokeResponse code_function_invoke_response = 1101;
+}
+
+// A pre-built HTTP request the server hands back inside a record response to
+// fetch one chunk of an asset's content (MMCS "approach A": the client replays
+// it verbatim). It carries every auth header, so no authorizeGet call is needed.
+// Its position in the response varies, so it is found by shape, see
+// `find_asset_requests`.
+message AssetDownloadRequest {
+  optional string host = 1;
+  optional uint32 port = 2;
+  optional string method = 3;
+  optional string path = 4;
+  optional string scheme = 7;
+  repeated NamedHeader headers = 8;
+}

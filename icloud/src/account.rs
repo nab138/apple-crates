@@ -1,63 +1,15 @@
 use adi::proxy::{ADIError, ADIResult};
+use cloudkit::{CloudKitToken, DSID, MmeAuthToken};
+use grandslam::AccountHTTPSession;
 use grandslam::plist_request::dict_to_body;
-use grandslam::{AccountHTTPSession, AppToken};
 use plist::{Dictionary, Value};
 use plist_macros::dict;
-use reqwest::{Method, RequestBuilder};
+use reqwest::{Method, RequestBuilder, StatusCode};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use thiserror::Error;
 
 pub use grandslam::tokens::PasswordEquivalentToken;
-
-/// Numeric account ID returned by iCloud, distinct from GrandSlam's alternate ID.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct DSID(String);
-
-impl From<String> for DSID {
-    fn from(value: String) -> Self {
-        DSID(value)
-    }
-}
-
-impl AsRef<str> for DSID {
-    fn as_ref(&self) -> &str {
-        &self.0
-    }
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct MmeAuthToken(String);
-
-impl From<String> for MmeAuthToken {
-    fn from(value: String) -> Self {
-        MmeAuthToken(value)
-    }
-}
-
-impl AsRef<str> for MmeAuthToken {
-    fn as_ref(&self) -> &str {
-        &self.0
-    }
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct CloudKitToken(String);
-
-impl From<String> for CloudKitToken {
-    fn from(value: String) -> Self {
-        CloudKitToken(value)
-    }
-}
-
-impl AsRef<str> for CloudKitToken {
-    fn as_ref(&self) -> &str {
-        &self.0
-    }
-}
 
 /// iCloud's service data. Extract only the credentials needed by each service.
 /// Deliberately has no Debug implementation: the dictionary contains credentials.
@@ -77,9 +29,9 @@ impl AccountSettings {
             Value::String(ds_id)
                 if !ds_id.is_empty() && ds_id.bytes().all(|byte| byte.is_ascii_digit()) =>
             {
-                Some(DSID(ds_id.clone()))
+                Some(DSID::from(ds_id.clone()))
             }
-            Value::Integer(ds_id) => Some(DSID(ds_id.as_unsigned()?.to_string())),
+            Value::Integer(ds_id) => Some(DSID::from(ds_id.as_unsigned()?.to_string())),
             _ => None,
         }
     }
@@ -120,6 +72,29 @@ impl AccountSettings {
 
     pub fn cloudkit_token(&self) -> Option<CloudKitToken> {
         self.token("cloudKitToken").map(CloudKitToken::from)
+    }
+
+    /// The `com.apple.private.ids` delegate's auth token: the IDS/IDMS service
+    /// credential (the pairing `idmsdata` candidate), present only when the
+    /// login requested and received the IDS delegate. Distinct from `mme_token`.
+    pub fn ids_auth_token(&self) -> Option<String> {
+        self.ids_delegate()?
+            .get("auth-token")?
+            .as_string()
+            .map(String::from)
+    }
+
+    /// The `com.apple.private.ids` delegate's realm user id, paired with the
+    /// auth token for IDS authentication.
+    pub fn ids_profile_id(&self) -> Option<String> {
+        self.ids_delegate()?
+            .get("profile-id")?
+            .as_string()
+            .map(String::from)
+    }
+
+    fn ids_delegate(&self) -> Option<&Dictionary> {
+        self.0.get("com.apple.private.ids")?.as_dictionary()
     }
 
     /// Every token the login returned, by name (`mmeAuthToken`, `cloudKitToken`…).
@@ -181,6 +156,24 @@ impl AccountSettings {
     }
 }
 
+/// The profile picture and the square the account chose to show of it.
+pub struct MyPhoto {
+    pub data: Vec<u8>,
+    pub crop_rect: Option<[f64; 4]>,
+}
+
+#[derive(Debug, Error)]
+pub enum MyPhotoError {
+    #[error("Cannot generate device authentication data: {0}")]
+    Anisette(#[from] ADIError),
+    #[error("iCloud request failed: {0}")]
+    Network(#[from] reqwest::Error),
+    #[error("Cannot parse the iCloud URL configuration: {0}")]
+    Parsing(#[from] plist::Error),
+    #[error("The iCloud URL configuration has no profile picture URL")]
+    MissingURL,
+}
+
 #[derive(Debug, Error)]
 pub enum LoginError {
     #[error("Cannot generate device authentication data: {0}")]
@@ -205,17 +198,20 @@ pub enum LoginError {
 /// Whether a particular client/account is accepted without it must be checked live.
 /// This request neither registers IDS nor accepts new terms of service.
 pub fn login_request_builder(
-    session: &AccountHTTPSession<'_, '_>,
+    session: &AccountHTTPSession<'_>,
     apple_id: &str,
     token: &PasswordEquivalentToken,
     language: &str,
     timezone: &str,
 ) -> ADIResult<RequestBuilder> {
     let request = dict! {
-        "delegates": dict! { "com.apple.mobileme": Dictionary::new() },
+        "delegates": dict! {
+            "com.apple.mobileme": Dictionary::new(),
+            "com.apple.private.ids": dict! { "protocol-version": "4" },
+        },
         "protocolVersion": "1.0",
         "userInfo": dict! {
-            "client-id": session.http_session.device().device_uuid.as_str(),
+            "client-id": session.device().uuid.as_str(),
             "language": language,
             "timezone": timezone,
         },
@@ -238,14 +234,17 @@ pub fn login_request_builder(
 /// well as in Basic authentication. Answered like `login_request_builder`'s
 /// request, so `login` finishes it.
 pub fn login_delegates_request_builder(
-    session: &AccountHTTPSession<'_, '_>,
+    session: &AccountHTTPSession<'_>,
     apple_id: &str,
     token: &PasswordEquivalentToken,
 ) -> ADIResult<RequestBuilder> {
     let request = dict! {
         "apple-id": apple_id.trim(),
-        "client-id": session.http_session.device().device_uuid.as_str(),
-        "delegates": dict! { "com.apple.mobileme": Dictionary::new() },
+        "client-id": session.device().uuid.as_str(),
+        "delegates": dict! {
+            "com.apple.mobileme": Dictionary::new(),
+            "com.apple.private.ids": dict! { "protocol-version": "4" },
+        },
         "password": token.as_ref(),
     };
 
@@ -259,6 +258,25 @@ pub fn login_delegates_request_builder(
         .header("Accept", "application/x-plist")
         .basic_auth(apple_id.trim(), Some(token.as_ref()))
         .body(dict_to_body(request)))
+}
+
+/// Sign in to iCloud with a password-equivalent token: the delegates login first, then the
+/// setup-assistant login, which answers accounts the first does not.
+pub async fn sign_in(
+    session: &AccountHTTPSession<'_>,
+    apple_id: &str,
+    token: &PasswordEquivalentToken,
+    language: &str,
+    timezone: &str,
+) -> Result<AccountSettings, LoginError> {
+    let delegates = login(login_delegates_request_builder(session, apple_id, token)?).await;
+    match delegates {
+        Ok(settings) => Ok(settings),
+        Err(_) => {
+            let request = login_request_builder(session, apple_id, token, language, timezone)?;
+            login(request).await
+        }
+    }
 }
 
 /// Finish a request made by `login_request_builder`, checking both status levels.
@@ -281,10 +299,17 @@ pub fn parse_login_response(response: &[u8]) -> Result<AccountSettings, LoginErr
     }?;
 
     let top_dsid = response.remove("dsid");
-    let mut delegate = response
+    let mut delegates = response
         .remove("delegates")
         .and_then(Value::into_dictionary)
-        .ok_or(LoginError::InvalidResponse("delegates"))?
+        .ok_or(LoginError::InvalidResponse("delegates"))?;
+
+    // The IDS delegate (auth-token + profile-id) is best-effort: a missing or
+    // failed `com.apple.private.ids` must never fail a login whose essential
+    // output is the MobileMe service data below.
+    let ids = ids_delegate_service_data(&mut delegates);
+
+    let mut delegate = delegates
         .remove("com.apple.mobileme")
         .and_then(Value::into_dictionary)
         .ok_or(LoginError::InvalidResponse("MobileMe delegate"))?;
@@ -304,7 +329,26 @@ pub fn parse_login_response(response: &[u8]) -> Result<AccountSettings, LoginErr
     {
         data.insert("dsid".into(), dsid);
     }
+    if let Some(ids) = ids {
+        data.insert("com.apple.private.ids".into(), Value::Dictionary(ids));
+    }
     Ok(AccountSettings(data))
+}
+
+/// The `com.apple.private.ids` delegate's service data (`auth-token`,
+/// `profile-id`), when the login requested it and the delegate succeeded.
+/// `None` on absence or a non-zero delegate status, so the IDS delegate never
+/// blocks a MobileMe login.
+fn ids_delegate_service_data(delegates: &mut Dictionary) -> Option<Dictionary> {
+    let mut delegate = delegates
+        .remove("com.apple.private.ids")
+        .and_then(Value::into_dictionary)?;
+    if delegate.get("status").and_then(Value::as_signed_integer) != Some(0) {
+        return None;
+    }
+    delegate
+        .remove("service-data")
+        .and_then(Value::into_dictionary)
 }
 
 #[derive(Debug, Error)]
@@ -321,42 +365,92 @@ pub enum AccountSettingsError {
     AccountMismatch,
 }
 
-pub struct ICloudSession<'lt, 'adi> {
-    pub http_session: AccountHTTPSession<'lt, 'adi>,
+pub struct ICloudSession<'adi> {
+    pub account_http_session: AccountHTTPSession<'adi>,
     pub ds_id: DSID,
     pub token: MmeAuthToken,
 }
 
-impl<'lt, 'adi> ICloudSession<'lt, 'adi> {
+impl<'adi> ICloudSession<'adi> {
     pub fn new(
-        http_session: AccountHTTPSession<'lt, 'adi>,
+        account_http_session: AccountHTTPSession<'adi>,
         ds_id: DSID,
         token: MmeAuthToken,
     ) -> Self {
         ICloudSession {
-            http_session,
+            account_http_session,
             ds_id,
             token,
         }
     }
 
-    pub fn simple_request_builder(&self, method: Method, url: &str) -> RequestBuilder {
-        self.http_session.simple_request_builder(method, url)
+    pub fn http_request_builder(&self, method: Method, url: &str) -> RequestBuilder {
+        self.account_http_session.http_request_builder(method, url)
     }
 
     pub fn anisette_request_builder(&self, method: Method, url: &str) -> ADIResult<RequestBuilder> {
-        self.http_session.anisette_request_builder(method, url)
+        self.account_http_session
+            .anisette_request_builder(method, url)
     }
 
     pub fn account_request_builder(&self, method: Method, url: &str) -> ADIResult<RequestBuilder> {
-        self.http_session.account_request_builder(method, url)
+        self.account_http_session
+            .account_request_builder(method, url)
     }
 
     pub fn icloud_request_builder(&self, method: Method, url: &str) -> ADIResult<RequestBuilder> {
         Ok(self
             .anisette_request_builder(method, url)?
-            .header("X-Apple-ADSID", self.http_session.alt_dsid.as_ref())
+            .header("X-Apple-ADSID", self.account_http_session.alt_dsid.as_ref())
             .basic_auth(self.ds_id.as_ref(), Some(self.token.as_ref())))
+    }
+
+    /// The account's profile picture, as AppleAccount's `AAMyPhotoRequest` loads it from the
+    /// `getMeCardPhoto` endpoint of the iCloud URL configuration. `None` without a picture.
+    pub async fn my_photo(&self) -> Result<Option<MyPhoto>, MyPhotoError> {
+        let configuration = self
+            .icloud_request_builder(
+                Method::GET,
+                "https://setup.icloud.com/configurations/init?context=settings",
+            )?
+            .send()
+            .await?
+            .error_for_status()?
+            .bytes()
+            .await?;
+        let configuration: Dictionary = plist::from_bytes(&configuration)?;
+        let url = configuration
+            .get("urls")
+            .and_then(Value::as_dictionary)
+            .unwrap_or(&configuration)
+            .get("getMeCardPhoto")
+            .and_then(Value::as_string)
+            .ok_or(MyPhotoError::MissingURL)?;
+
+        let response = self
+            .icloud_request_builder(Method::GET, url)?
+            .send()
+            .await?;
+        match response.status() {
+            StatusCode::NO_CONTENT | StatusCode::NOT_FOUND => Ok(None),
+            _ => {
+                let response = response.error_for_status()?;
+                // The header is `x,y,width,height`, AppleAccount's `cropRect`.
+                let crop_rect = response
+                    .headers()
+                    .get("X-MMe-Setup-Family-Photo")
+                    .and_then(|value| value.to_str().ok())
+                    .map(|value| {
+                        value
+                            .split(',')
+                            .filter_map(|part| part.trim().parse().ok())
+                            .collect::<Vec<f64>>()
+                    })
+                    .and_then(|parts| <[f64; 4]>::try_from(parts).ok());
+                let data = response.bytes().await?.to_vec();
+                Ok(Some(MyPhoto { data, crop_rect }).filter(|photo| !photo.data.is_empty()))
+            }
+        }
     }
 
     pub async fn account_settings(&self) -> Result<AccountSettings, AccountSettingsError> {
@@ -430,7 +524,7 @@ mod tests {
         };
 
         let settings = parse_login_response(&response(0, 0)).unwrap();
-        assert_eq!(settings.ds_id(), Some(DSID("1234".to_string())));
+        assert_eq!(settings.ds_id(), Some(DSID::from("1234".to_string())));
         // Empty tokens are not tokens.
         assert_eq!(
             settings.tokens().into_iter().collect::<Vec<_>>(),

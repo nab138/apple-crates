@@ -1,4 +1,9 @@
-use super::account::{AccountHTTPSession, ResponseTokenError, header_token, pe_header_token};
+use super::account::{
+    AccountHTTPSession, ResponseTokenError, compact_header_token, header_token, pe_header_token,
+};
+use crate::bundle_information::BundleInformation;
+use crate::device::Device;
+use crate::url_bag::URLBag;
 use adi::proxy::ADIResult;
 use plist::Dictionary;
 use plist_macros::dict;
@@ -6,7 +11,7 @@ use reqwest::header::HeaderMap;
 use reqwest::{Method, RequestBuilder};
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Token<T: AppToken> {
     pub duration: u64,
     // #[serde(rename = "cts")]
@@ -17,7 +22,7 @@ pub struct Token<T: AppToken> {
 }
 
 /// An app token for a service identifier supplied at runtime.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct RawToken {
     pub duration: u64,
     #[serde(rename = "expiry")]
@@ -39,7 +44,7 @@ pub trait AppToken: From<String> + AsRef<str> {
     const APP_TOKEN_IDENTIFIER: &'static str;
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct TokenBag(pub(super) Dictionary);
 
 impl TokenBag {
@@ -74,6 +79,27 @@ impl TokenBag {
         Ok(Self(tokens))
     }
 
+    /// Extract the service, heartbeat and password-equivalent tokens from a piggyback
+    /// validate-code response, whose tokens use the compact `service:token[:duration]` form.
+    /// The `com.apple.gs.idms.auth` identity token is the master credential, not a bag entry.
+    pub fn from_piggyback_headers(headers: &HeaderMap) -> Result<Self, ResponseTokenError> {
+        let mut tokens = Dictionary::new();
+        for name in ["x-apple-gs-token", "x-apple-hb-token", "x-apple-pe-token"] {
+            for value in headers.get_all(name) {
+                let (service, token) = compact_header_token(value, name)?;
+                let value = dict! {
+                    "token": token.token,
+                    "duration": token.duration,
+                    "expiry": token.expiry_epoch_millis,
+                };
+                if tokens.insert(service, value.into()).is_some() {
+                    return Err(ResponseTokenError::DuplicateService);
+                }
+            }
+        }
+        Ok(Self(tokens))
+    }
+
     pub fn entries(&self) -> Result<std::collections::BTreeMap<String, RawToken>, plist::Error> {
         self.0
             .iter()
@@ -88,36 +114,60 @@ impl TokenBag {
 }
 
 #[derive(Clone)]
-pub struct AppHTTPSession<'lt, 'adi, T: AppToken> {
-    pub http_session: AccountHTTPSession<'lt, 'adi>,
+pub struct AppHTTPSession<'adi, T: AppToken> {
+    pub account_http_session: AccountHTTPSession<'adi>,
     pub token: Token<T>,
 }
 
-impl<'lt, 'adi, T: AppToken> AppHTTPSession<'lt, 'adi, T> {
-    pub fn new(http_session: AccountHTTPSession<'lt, 'adi>, token: Token<T>) -> Self {
+impl<'adi, T: AppToken> AppHTTPSession<'adi, T> {
+    pub fn new(account_http_session: AccountHTTPSession<'adi>, token: Token<T>) -> Self {
         Self {
-            http_session,
+            account_http_session,
             token,
         }
     }
 
-    pub fn simple_request_builder(&self, method: Method, url: &str) -> RequestBuilder {
-        self.http_session.simple_request_builder(method, url)
+    pub fn device(&self) -> &Device {
+        self.account_http_session.device()
+    }
+
+    pub fn application_information(&self) -> &BundleInformation {
+        self.account_http_session.application_information()
+    }
+
+    pub fn url_bag(&self) -> &URLBag {
+        self.account_http_session.url_bag()
+    }
+
+    pub fn http_request_builder(&self, method: Method, url: &str) -> RequestBuilder {
+        self.account_http_session.http_request_builder(method, url)
     }
 
     pub fn anisette_request_builder(&self, method: Method, url: &str) -> ADIResult<RequestBuilder> {
-        self.http_session.anisette_request_builder(method, url)
+        self.account_http_session
+            .anisette_request_builder(method, url)
     }
 
     pub fn account_request_builder(&self, method: Method, url: &str) -> ADIResult<RequestBuilder> {
-        self.http_session.account_request_builder(method, url)
+        self.account_http_session
+            .account_request_builder(method, url)
     }
 
     pub fn app_request_builder(&self, method: Method, url: &str) -> ADIResult<RequestBuilder> {
+        self.app_request_builder_with_content_type(method, url, "text/x-xml-plist")
+    }
+
+    /// The app request for a service that speaks another media type, which it is sent and asked in.
+    pub fn app_request_builder_with_content_type(
+        &self,
+        method: Method,
+        url: &str,
+        content_type: &str,
+    ) -> ADIResult<RequestBuilder> {
         Ok(self
             .account_request_builder(method, url)?
-            .header("Content-Type", "text/x-xml-plist")
-            .header("Accept", "text/x-xml-plist")
+            .header("Content-Type", content_type)
+            .header("Accept", content_type)
             .header("X-Apple-App-Info", T::APP_TOKEN_IDENTIFIER)
             .header("X-Apple-GS-Token", self.token.token.as_ref()))
     }

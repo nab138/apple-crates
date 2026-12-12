@@ -1,0 +1,22 @@
+[package]
+name = "pcs"
+license = "SSPL-1.0"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+aes-gcm.workspace = true
+aes-kw = { version = "0.2", features = ["alloc"] }
+der = { version = "0.7.10", features = ["alloc", "derive", "std"] }
+plist.workspace = true
+p256 = { version = "0.13", features = ["ecdh", "ecdsa"] }
+sha2.workspace = true
+thiserror.workspace = true
+
+[features]
+# Tests that read real, account-specific fixtures from the git-excluded research/
+# folder. Off by default so the crate builds and ships without them.
+research = []
+
+[dev-dependencies]
+rand_core = { version = "0.6", features = ["getrandom"] }

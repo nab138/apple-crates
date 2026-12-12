@@ -1,6 +1,7 @@
-use crate::activation::sign_sha1;
+use crate::certified_key::{NonceError, NonceKind, signed_nonce};
 use crate::protocol::{Command, CourierError, Frame, FrameReader, Message, TIMEOUT};
-use crate::{APPLE_ROOT_CA, PushIdentity};
+use crate::PushIdentity;
+use apple_certificates::APPLE_ROOT_CA;
 use bytes::Bytes;
 use plist::{Dictionary, Value};
 use reqwest::Client;
@@ -10,7 +11,7 @@ use sha1::{Digest, Sha1};
 use std::fmt;
 use std::io;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 use thiserror::Error;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
@@ -38,9 +39,7 @@ pub enum ConnectError {
     #[error("Courier connection failed: {0}")]
     Io(#[from] io::Error),
     #[error("Nonce signing failed: {0}")]
-    Signing(#[from] rsa::Error),
-    #[error("System clock precedes Unix epoch: {0}")]
-    Clock(#[from] std::time::SystemTimeError),
+    Nonce(#[from] NonceError),
     #[error("Courier handshake failed: {0}")]
     Courier(#[from] CourierError),
     #[error("APS rejected the connection with status {0}")]
@@ -389,7 +388,7 @@ async fn handshake(
     let (host, server_name) = courier_address(client).await?;
     let mut stream = connect_tls(&host, server_name).await?;
 
-    let (nonce, signature) = sign_nonce(identity)?;
+    let (nonce, signature) = signed_nonce(identity.private_key(), NonceKind::Push, &[])?;
     Message::Connect {
         previous,
         certificate: identity.certificate(),
@@ -479,17 +478,4 @@ async fn connect_tls(
     Ok(TlsConnector::from(Arc::new(config))
         .connect(server_name, socket)
         .await?)
-}
-
-/// APS nonce: discriminator 0, big-endian Unix milliseconds, then 8 random bytes.
-fn sign_nonce(identity: &PushIdentity) -> Result<([u8; 17], Vec<u8>), ConnectError> {
-    let millis = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64;
-    let mut nonce = [0; 17];
-    nonce[1..9].copy_from_slice(&millis.to_be_bytes());
-    OsRng.fill_bytes(&mut nonce[9..]);
-
-    // Apple's nonce signer prefixes its RSA/SHA-1 signature with these bytes.
-    let raw_signature = sign_sha1(identity.private_key(), &nonce)?;
-    let signature = [&[1u8, 1][..], &raw_signature[..]].concat();
-    Ok((nonce, signature))
 }

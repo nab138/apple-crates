@@ -1,0 +1,24 @@
+// Reconstructed from blacktop/ipsw (MIT), internal/download/pcc/ATResearcherApi.pb.go.
+syntax = "proto3";
+
+import "transparency.proto";
+
+message ATLogInclusionProofRequest {
+  ProtocolVersion version = 1;
+  Application application = 2;
+  repeated bytes identifier = 3;
+}
+
+message ATLogInclusionProofResponse {
+  message Leaf {
+    NodeType nodeType = 1;
+    bytes nodeBytes = 2;
+    uint64 nodePosition = 3;
+    repeated bytes hashesOfPeersInPathToRoot = 4;
+    bytes rawData = 5;
+    bytes metadata = 6;
+  }
+  Status status = 1;
+  SignedObject slh = 2;
+  repeated Leaf leaves = 3;
+}

@@ -1,0 +1,20 @@
+[package]
+name = "kernel-collection"
+license = "APSL-2.0"
+version = "0.1.0"
+description = "Link an arm64e boot kernel collection from a kernel and its kexts"
+edition = "2024"
+repository = "https://github.com/Dadoum/apple-crates"
+
+[dependencies]
+byteorder = "1.5"
+hmac.workspace = true
+lzfse_rust = "0.2"
+macho.workspace = true
+plist.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+image4 = { version = "0.8", features = ["payload"] }
+kernelcache-unlink.workspace = true
