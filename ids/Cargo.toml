@@ -1,10 +1,10 @@
 [package]
 name = "ids"
+version.workspace = true
+repository.workspace = true
 license = "MPL-2.0"
-version = "0.1.0"
 edition = "2024"
 description = "Apple Identity Services (IDS) registration and messaging"
-repository = "https://github.com/Dadoum/apple-crates"
 
 [dependencies]
 adi.workspace = true

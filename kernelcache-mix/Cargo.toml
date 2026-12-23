@@ -1,7 +1,8 @@
 [package]
 name = "kernelcache-mix"
+version.workspace = true
+repository.workspace = true
 license = "MPL-2.0"
-version = "0.1.0"
 description = "Mix an iPhone-virtualisation kernelcache from a research board's, with vphone-cli's recipes"
 edition = "2024"
 

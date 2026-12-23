@@ -1,7 +1,8 @@
 [package]
 name = "restore"
+version.workspace = true
+repository.workspace = true
 license = "MPL-2.0"
-version = "0.1.0"
 edition = "2024"
 description = "Restoring and updating iOS devices, virtual and physical: the sequence from DFU or recovery mode to restore mode, over idevice's transports"
 

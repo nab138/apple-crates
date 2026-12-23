@@ -1,7 +1,8 @@
 [package]
 name = "kernelcache-unlink"
+version.workspace = true
+repository.workspace = true
 license = "MPL-2.0"
-version = "0.1.0"
 description = "Split an arm64e kernel collection into standalone Mach-Os"
 edition = "2024"
 

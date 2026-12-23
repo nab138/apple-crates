@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "adi"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bincode",
  "log",
@@ -14,7 +14,7 @@ dependencies = [
 
 [[package]]
 name = "adid-xpc"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "adi",
  "block",
@@ -120,7 +120,7 @@ dependencies = [
 
 [[package]]
 name = "airdrop"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64",
  "cms",
@@ -159,7 +159,7 @@ checksum = "250f629c0161ad8107cf89319e990051fae62832fd343083bea452d93e2205fd"
 
 [[package]]
 name = "android-coreadi"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "adi",
  "elf-loader",
@@ -237,24 +237,24 @@ checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
 
 [[package]]
 name = "apfs-patch"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "thiserror 2.0.18",
 ]
 
 [[package]]
 name = "apple-certificates"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "apple-codesign-quick"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "byteorder",
  "cms",
  "const-oid 0.9.6",
  "der",
- "macho",
+ "macho-ac",
  "memmap2",
  "pem-rfc7468",
  "plist",
@@ -270,7 +270,7 @@ dependencies = [
 
 [[package]]
 name = "aps"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "apple-certificates",
  "bytes",
@@ -635,7 +635,7 @@ dependencies = [
 
 [[package]]
 name = "cloudkit"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "adi",
  "flate2",
@@ -750,7 +750,7 @@ checksum = "a6ef517f0926dd24a1582492c791b6a4818a4d94e789a334894aa15b0d12f55c"
 
 [[package]]
 name = "contacts-data"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "thiserror 2.0.18",
  "uuid",
@@ -1086,7 +1086,7 @@ checksum = "91622ff5e7162018101f2fea40d6ebf4a78bbe5a49736a2020649edf9693679e"
 
 [[package]]
 name = "elf-loader"
-version = "2.0.0"
+version = "0.2.0"
 dependencies = [
  "goblin",
  "log",
@@ -1167,7 +1167,7 @@ dependencies = [
 
 [[package]]
 name = "fairplay"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aes 0.9.1",
  "cbc 0.2.1",
@@ -1219,7 +1219,7 @@ checksum = "5baebc0774151f905a1a2cc41989300b1e6fbb29aff0ceffa1064fdd3088d582"
 
 [[package]]
 name = "firmware-catalog"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "apple-certificates",
  "futures-util",
@@ -1462,7 +1462,7 @@ dependencies = [
 
 [[package]]
 name = "grandslam"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "adi",
  "aes 0.9.1",
@@ -1714,7 +1714,7 @@ dependencies = [
 
 [[package]]
 name = "icloud"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "adi",
  "aes 0.9.1",
@@ -1872,7 +1872,7 @@ dependencies = [
 
 [[package]]
 name = "ids"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "adi",
  "aps",
@@ -1963,7 +1963,7 @@ dependencies = [
 
 [[package]]
 name = "ios-catalog"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "flate2",
  "hex",
@@ -1979,7 +1979,7 @@ dependencies = [
 
 [[package]]
 name = "ipa"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "apple-codesign-quick",
  "ar",
@@ -1991,7 +1991,7 @@ dependencies = [
  "image",
  "log",
  "lzma-rs",
- "macho",
+ "macho-ac",
  "plist",
  "rayon",
  "ruzstd",
@@ -2033,7 +2033,7 @@ checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
 
 [[package]]
 name = "itunes"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "adi",
  "base64",
@@ -2142,7 +2142,7 @@ dependencies = [
 
 [[package]]
 name = "kcjoining"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aes-gcm",
  "der",
@@ -2167,14 +2167,14 @@ dependencies = [
 
 [[package]]
 name = "kernel-collection"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "byteorder",
  "hmac 0.13.0",
  "image4",
  "kernelcache-unlink",
  "lzfse_rust",
- "macho",
+ "macho-ac",
  "plist",
  "sha2 0.11.0",
  "thiserror 2.0.18",
@@ -2182,7 +2182,7 @@ dependencies = [
 
 [[package]]
 name = "kernelcache-mix"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "flate2",
  "kernel-collection",
@@ -2198,14 +2198,14 @@ dependencies = [
 
 [[package]]
 name = "kernelcache-unlink"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "apple-certificates",
  "firmware-catalog",
  "hmac 0.13.0",
  "image4",
  "lzfse_rust",
- "macho",
+ "macho-ac",
  "plist",
  "remote-zip",
  "reqwest",
@@ -2250,7 +2250,7 @@ checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 
 [[package]]
 name = "library-coreadi"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "adi",
  "dlopen2",
@@ -2319,8 +2319,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "macho"
-version = "0.1.0"
+name = "macho-ac"
+version = "0.2.0"
 dependencies = [
  "byteorder",
  "thiserror 2.0.18",
@@ -2328,7 +2328,7 @@ dependencies = [
 
 [[package]]
 name = "macos-catalog"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "flate2",
  "futures-util",
@@ -2485,7 +2485,7 @@ dependencies = [
 
 [[package]]
 name = "octagon"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aes-gcm",
  "aes-siv",
@@ -2623,7 +2623,7 @@ dependencies = [
 
 [[package]]
 name = "pcs"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aes-gcm",
  "aes-kw",
@@ -2765,7 +2765,7 @@ dependencies = [
 
 [[package]]
 name = "plist-macros"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "plist",
 ]
@@ -2876,7 +2876,7 @@ dependencies = [
 
 [[package]]
 name = "provisioning"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aes 0.8.4",
  "apple-codesign-quick",
@@ -3167,7 +3167,7 @@ dependencies = [
 
 [[package]]
 name = "remote-zip"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async_http_range_reader",
  "async_zip",
@@ -3236,7 +3236,7 @@ dependencies = [
 
 [[package]]
 name = "restore"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "crc32fast",
  "idevice",
@@ -3248,10 +3248,10 @@ dependencies = [
 
 [[package]]
 name = "restore-seal-patch"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "apfs-patch",
- "macho",
+ "macho-ac",
  "sha2 0.11.0",
  "thiserror 2.0.18",
 ]
@@ -3679,7 +3679,7 @@ dependencies = [
 
 [[package]]
 name = "sharing"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "adi",
  "base64",
@@ -4217,7 +4217,7 @@ dependencies = [
 
 [[package]]
 name = "transparency-log"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "apple-certificates",
  "hex",
@@ -4730,7 +4730,7 @@ dependencies = [
 
 [[package]]
 name = "xcode"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "adi",
  "android-coreadi",

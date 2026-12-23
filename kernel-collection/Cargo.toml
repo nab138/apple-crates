@@ -1,10 +1,10 @@
 [package]
 name = "kernel-collection"
+version.workspace = true
+repository.workspace = true
 license = "APSL-2.0"
-version = "0.1.0"
 description = "Link an arm64e boot kernel collection from a kernel and its kexts"
 edition = "2024"
-repository = "https://github.com/Dadoum/apple-crates"
 
 [dependencies]
 byteorder = "1.5"

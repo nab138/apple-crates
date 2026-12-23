@@ -1,10 +1,10 @@
 [package]
 name = "ipa"
+version.workspace = true
+repository.workspace = true
 license = "MPL-2.0"
-version = "0.1.0"
-description = "Read, patch, sign and repack IPA files, and inject tweaks into them"
+description = "Read, patch, sign and repack IPA files, and inject tweaks into them (apple-crates)"
 edition = "2024"
-repository = "https://github.com/Dadoum/apple-crates"
 
 [dependencies]
 apple-codesign-quick.workspace = true

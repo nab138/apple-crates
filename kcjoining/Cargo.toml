@@ -1,10 +1,10 @@
 [package]
 name = "kcjoining"
+version.workspace = true
+repository.workspace = true
 license = "MPL-2.0"
-version = "0.1.0"
 edition = "2024"
 description = "The applicant side of Apple's KCJoining pairing, as the iCloud for Windows piggyback second factor runs it"
-repository = "https://github.com/Dadoum/apple-crates"
 
 [dependencies]
 thiserror.workspace = true

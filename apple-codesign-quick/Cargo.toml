@@ -1,10 +1,10 @@
 [package]
 name = "apple-codesign-quick"
+version.workspace = true
+repository.workspace = true
 license = "MPL-2.0"
-version = "0.1.0"
-description = "A quick and probably quirky crate to codesign Apple application bundles; based on Sideloader's D code"
+description = "A quick and probably quirky crate to codesign Apple application bundles; based on Sideloader's D code (apple-crates)"
 edition = "2024"
-repository = "https://github.com/Dadoum/apple-crates"
 
 [dependencies]
 macho.workspace = true

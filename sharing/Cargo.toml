@@ -1,7 +1,8 @@
 [package]
 name = "sharing"
+version.workspace = true
+repository.workspace = true
 license = "MPL-2.0"
-version = "0.1.0"
 edition = "2024"
 
 # Apple's Sharing identity service: the IDMS AppleID-identity endpoints that

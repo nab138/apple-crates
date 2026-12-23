@@ -1,7 +1,8 @@
 [package]
 name = "airdrop"
+version.workspace = true
+repository.workspace = true
 license = "MPL-2.0"
-version = "0.1.0"
 edition = "2024"
 
 # The AirDrop protocol between two devices on a link (AWDL, or any IPv6 link):

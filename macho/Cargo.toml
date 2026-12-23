@@ -1,10 +1,13 @@
 [package]
-name = "macho"
+name = "macho-ac"
+version.workspace = true
+repository.workspace = true
 license = "MPL-2.0"
-version = "0.1.0"
-description = "Parse, edit and write Mach-O files"
+description = "Parse, edit and write Mach-O files (apple-crates)"
 edition = "2024"
-repository = "https://github.com/Dadoum/apple-crates"
+
+[lib]
+name = "macho"
 
 [dependencies]
 byteorder = "1.5"
