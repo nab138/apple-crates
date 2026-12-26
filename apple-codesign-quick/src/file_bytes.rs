@@ -51,6 +51,6 @@ pub(crate) fn read_file_bytes(path: &Path) -> Result<FileBytes> {
     {
         fs::read(path)
             .map(FileBytes::Owned)
-            .map_err(|source| CodeSignError::io(path, source))
+            .map_err(CodeSignError::io(path))
     }
 }
