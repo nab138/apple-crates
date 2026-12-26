@@ -3,13 +3,13 @@ use crate::macho::DEFAULT_CMS_BLOB_RESERVATION;
 use crate::signature::{CmsSigner, EMPTY_REQUIREMENTS_BLOB};
 use crate::signer::{SigningIdentity, SigningInputs, sign_file, sign_parsed, write_macho};
 use code_resources::FileHash;
+use isideload_vfs::fs;
 use macho::MachO;
 use plist::Dictionary;
 use rayon::prelude::*;
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fmt;
-use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 mod code_resources;
@@ -330,7 +330,7 @@ impl Bundle {
 
         // Decrypted App Store apps still carry their FairPlay files, which are not ours to seal.
         let fairplay_dir = self.path.join(FAIRPLAY_DIR);
-        if fairplay_dir.exists() {
+        if fs::metadata(&fairplay_dir).is_ok() {
             fs::remove_dir_all(&fairplay_dir).map_err(CodeSignError::io(&fairplay_dir))?;
         }
 
@@ -338,7 +338,7 @@ impl Bundle {
         reject_symlink(&code_signature_dir)?;
         fs::create_dir_all(&code_signature_dir).map_err(CodeSignError::io(&code_signature_dir))?;
         let code_resources_path = code_signature_dir.join(CODE_RESOURCES_FILE);
-        if code_resources_path.exists() {
+        if fs::metadata(&code_resources_path).is_ok() {
             fs::remove_file(&code_resources_path)
                 .map_err(CodeSignError::io(&code_resources_path))?;
         }
@@ -664,7 +664,7 @@ pub(crate) mod tests {
                 .filter(|parent| parent.starts_with(&root))
             {
                 let sealed_path = parent.join(CODE_SIGNATURE_DIR).join(CODE_RESOURCES_FILE);
-                if !sealed_path.exists() {
+                if !fs::metadata(&sealed_path).is_ok() {
                     continue;
                 }
                 let sealed: Dictionary = plist::from_file(&sealed_path).unwrap();

@@ -6,10 +6,10 @@ use crate::signature::{
     entitlement_exec_flags,
 };
 use byteorder::{BigEndian, ByteOrder};
+use isideload_vfs::fs;
 use macho::{MachO, Slice};
 use plist::Dictionary;
 use rayon::prelude::*;
-use std::fs;
 use std::path::Path;
 
 // Our CMS blob keeps its size between attempts, but a custom CmsSigner may not.

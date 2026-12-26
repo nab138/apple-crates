@@ -5,14 +5,14 @@ use cms::cert::{CertificateChoices, IssuerAndSerialNumber};
 use cms::signed_data::{EncapsulatedContentInfo, SignerIdentifier};
 use const_oid::ObjectIdentifier;
 use der::asn1::{Any, GeneralizedTime, OctetStringRef, SetOfVec, UtcTime};
-use der::{DateTime, Decode, Encode, Sequence};
+use der::{DateTime, Decode, Encode, ErrorKind, Sequence};
 use plist::{Dictionary, Value};
 use rsa::pkcs1::DecodeRsaPrivateKey;
 use rsa::pkcs1v15::SigningKey;
 use rsa::pkcs8::{DecodePrivateKey, DecodePublicKey};
 use rsa::{RsaPrivateKey, RsaPublicKey};
 use spki::AlgorithmIdentifierOwned;
-use std::time::SystemTime;
+use web_time::{SystemTime, UNIX_EPOCH};
 use x509_cert::Certificate;
 use x509_cert::attr::{Attribute, AttributeValue};
 
@@ -278,7 +278,11 @@ fn certificate_chain_for_signer(
 }
 
 fn signing_time_attribute(signing_time: SystemTime) -> Result<Attribute> {
-    let date_time = DateTime::from_system_time(signing_time).map_err(CodeSignError::cms)?;
+    let date_time = signing_time
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| ErrorKind::DateTime.into())
+        .and_then(DateTime::from_unix_duration)
+        .map_err(CodeSignError::cms)?;
     // RFC 5652 wants UTCTime between 1950 and 2049.
     let time_der = if (1950..2050).contains(&date_time.year()) {
         UtcTime::from_date_time(date_time)

@@ -226,9 +226,9 @@ mod tests {
 
         let test_root = crate::bundle::tests::test_dir("files2-omission");
         let child_path = test_root.join("PlugIns/Widget.appex");
-        std::fs::create_dir_all(child_path.join(super::super::CODE_SIGNATURE_DIR)).unwrap();
-        std::fs::write(child_path.join("Widget"), b"executable").unwrap();
-        std::fs::write(
+        isideload_vfs::fs::create_dir_all(child_path.join(super::super::CODE_SIGNATURE_DIR)).unwrap();
+        isideload_vfs::fs::write(child_path.join("Widget"), b"executable").unwrap();
+        isideload_vfs::fs::write(
             child_path
                 .join(super::super::CODE_SIGNATURE_DIR)
                 .join(super::super::CODE_RESOURCES_FILE),
@@ -254,7 +254,7 @@ mod tests {
                 .contains_key("PlugIns/Widget.appex/_CodeSignature/CodeResources")
         );
 
-        std::fs::remove_dir_all(test_root).unwrap();
+        isideload_vfs::fs::remove_dir_all(test_root).unwrap();
     }
 
     #[test]

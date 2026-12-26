@@ -4,7 +4,7 @@ use apple_codesign_quick::{
     RustCryptoCmsSigner, SigningIdentity,
 };
 use std::collections::BTreeMap;
-use std::fs;
+use isideload_vfs::fs;
 use std::path::{Path, PathBuf};
 
 fn main() -> Result<()> {
