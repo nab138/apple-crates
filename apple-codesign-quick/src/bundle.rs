@@ -200,7 +200,8 @@ impl Bundle {
         let path = path.into();
         let info_path = path.join("Info.plist");
         reject_symlink(&info_path)?;
-        if !info_path.is_file() {
+        let metadata = fs::metadata(&info_path);
+        if !metadata.is_ok() || !metadata.unwrap().is_file() {
             return Err(CodeSignError::MissingInfoPlist(info_path));
         }
 
