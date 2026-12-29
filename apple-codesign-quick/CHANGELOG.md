@@ -12,8 +12,8 @@ under "Changed". The new signing API is listed under "Added", and the API it rep
 - **Nested bundles are all signed, innermost first.** Previously only the direct children of
   `Frameworks/` and `PlugIns/` were signed. Bundles in `Watch/`, `AppClips/` and `Extensions/`
   (ExtensionKit), and anything nested deeper (PlugIns of a Watch app, frameworks of an extension),
-  kept their original signature, so iOS rejected the install. Now every `.app`, `.appex` and
-  `.framework` with an executable is signed wherever it is. Each bundle seals the ones inside it, and
+  kept their original signature, so iOS rejected the install. Now every `.app`, `.appex`,
+  `.framework` and `.xctest` with an executable is signed wherever it is. Each bundle seals the ones inside it, and
   each gets `entitlements_by_bundle_id` and `embedded_mobileprovisions_by_bundle_id` for its own
   bundle id.
 - Directories with an `Info.plist` but no `CFBundleExecutable` (`.bundle` resource bundles, codeless
