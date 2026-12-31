@@ -114,7 +114,7 @@ impl AccountSettings {
         let mut dataclasses = BTreeMap::new();
         let bags = ["mobilemeAccountInfo", "com.apple.mobileme"]
             .iter()
-            .filter_map(|bag| self.0.get(*bag)?.as_dictionary())
+            .filter_map(|bag| self.0.get(bag)?.as_dictionary())
             .chain(std::iter::once(&self.0));
         for bag in bags {
             for (name, properties) in bag {
@@ -140,7 +140,7 @@ impl AccountSettings {
         // (measured 26 Oct 2026) under com.apple.mobileme.
         ["mobilemeAccountInfo", "com.apple.mobileme"]
             .iter()
-            .filter_map(|bag| self.0.get(*bag)?.as_dictionary())
+            .filter_map(|bag| self.0.get(bag)?.as_dictionary())
             .chain(std::iter::once(&self.0))
             .find_map(|services| services.get(dataclass)?.as_dictionary())
     }

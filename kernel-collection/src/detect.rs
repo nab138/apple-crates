@@ -57,12 +57,62 @@ pub fn build_root_len(base: &[u8]) -> Option<usize> {
         .find_map(|path| path.find(EXTENSIONS))
 }
 
+/// Whether the collection header's `LC_UNIXTHREAD` sets `x16` to the kernel's `__TEXT_EXEC`
+/// address (as macOS 27's builder does).
+pub fn detect_thread_x16(base: &[u8]) -> bool {
+    let Ok(collection) = Slice::parse(base.to_vec()) else {
+        return false;
+    };
+    let Some(thread) = collection
+        .load_commands()
+        .into_iter()
+        .find(|command| command.command == macho::LC_UNIXTHREAD)
+    else {
+        return false;
+    };
+    let x16_offset = 16 + 8 * 16;
+    let Some(Ok(x16_bytes)) = thread
+        .data
+        .get(x16_offset..x16_offset + 8)
+        .map(<[u8; 8]>::try_from)
+    else {
+        return false;
+    };
+    let x16 = u64::from_le_bytes(x16_bytes);
+    if x16 == 0 {
+        return false;
+    }
+    let Ok(entries) = collection.fileset_entries() else {
+        return false;
+    };
+    let Some(kernel) = entries
+        .into_iter()
+        .find(|entry| entry.entry_id == KERNEL_ID)
+    else {
+        return false;
+    };
+    let Some(header) = base.get(kernel.file_offset as usize..) else {
+        return false;
+    };
+    let Ok(image) = Slice::parse(header.to_vec()) else {
+        return false;
+    };
+    let Ok(segments) = image.segments() else {
+        return false;
+    };
+    segments
+        .into_iter()
+        .find(|segment| segment.name == "__TEXT_EXEC")
+        .is_some_and(|segment| segment.vm_address == x16)
+}
+
 impl BuildOptions {
     /// The options that link what `base` was linked with: its layout, its build root and the
     /// keys of its prelink info that are not about a kext.
     pub fn from_base(base: &[u8]) -> Result<BuildOptions> {
         let mut options = BuildOptions::new(detect_layout(base)?);
         options.volume_root_len = build_root_len(base).unwrap_or(0);
+        options.set_thread_x16 = detect_thread_x16(base);
         let info = read_prelink_info(base)?;
         for (key, value) in info {
             if key != "_PrelinkInfoDictionary" && key != "_PrelinkKCID" {

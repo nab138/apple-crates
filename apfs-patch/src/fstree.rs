@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 
 use crate::bytes::{sub, u16_at, u32_at, u64_at};
 use crate::error::{ApfsError, Result};
@@ -10,7 +10,7 @@ pub(crate) const TYPE_FILE_EXTENT: u64 = 8;
 const TYPE_DIR_REC: u64 = 9;
 
 // The root directory's inode number, where a path walk starts.
-const ROOT_DIR_INO: u64 = 2;
+pub(crate) const ROOT_DIR_INO: u64 = 2;
 // bsd_flags: the file's data is decmpfs-compressed.
 const UF_COMPRESSED: u32 = 0x0000_0020;
 // The fixed part of j_inode_val, before the extended fields.
@@ -18,16 +18,59 @@ const INODE_FIXED: usize = 92;
 // INO_EXT_TYPE_DSTREAM: the extended field carrying j_dstream (its first u64 is the logical size).
 const INO_EXT_TYPE_DSTREAM: u8 = 8;
 
+// The xattr that holds a symlink's target, and the flag saying the value sits inside the record.
+const SYMLINK_XATTR: &str = "com.apple.fs.symlink";
+const XATTR_DATA_EMBEDDED: u16 = 0x0002;
+// The flag saying the value is a data stream: its id and a j_dstream follow.
+const XATTR_DATA_STREAM: u16 = 0x0001;
+const DECMPFS_XATTR: &str = "com.apple.decmpfs";
+const FORK_XATTR: &str = "com.apple.ResourceFork";
+
+/// Where an extended attribute's value is: in its record, or in a data stream of its own whose
+/// extents are recorded under `id`.
+pub(crate) enum Xattr {
+    Embedded(Vec<u8>),
+    Stream { id: u64, size: u64 },
+}
+
+fn parse_xattr_value(value: &[u8]) -> Result<Option<Xattr>> {
+    let flags = u16_at(value, 0)?;
+    let data = sub(value, 4, u16_at(value, 2)? as usize)?;
+    if flags & XATTR_DATA_EMBEDDED != 0 {
+        Ok(Some(Xattr::Embedded(data.to_vec())))
+    } else if flags & XATTR_DATA_STREAM != 0 {
+        // xattr_obj_id, then a j_dstream whose first field is the size.
+        Ok(Some(Xattr::Stream {
+            id: u64_at(data, 0)?,
+            size: u64_at(data, 8)?,
+        }))
+    } else {
+        Ok(None)
+    }
+}
+
 pub(crate) struct Inode {
     pub private_id: u64,
     pub bsd_flags: u32,
+    pub nlink: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub mode: u16,
     pub size: Option<u64>,
+    /// `uncompressed_size`, meaningful only for decmpfs-compressed files.
+    pub uncompressed_size: u64,
 }
 
+/// One run of a file's data: `(logical byte, physical block, byte length)`.
+pub(crate) type Run = (u64, u64, u64);
+
 pub(crate) struct Catalog {
-    drecs: HashMap<(u64, String), u64>,
+    drecs: BTreeMap<(u64, String), u64>,
     inodes: HashMap<u64, Inode>,
-    decmpfs: HashSet<u64>,
+    decmpfs: HashMap<u64, Xattr>,
+    forks: HashMap<u64, Xattr>,
+    symlinks: HashMap<u64, Vec<u8>>,
+    extents: HashMap<u64, Vec<Run>>,
 }
 
 /// `(object id, record type)` from a j_key.
@@ -36,8 +79,9 @@ pub(crate) fn key_id_and_type(key: &[u8]) -> Result<(u64, u64)> {
     Ok((value & 0x0FFF_FFFF_FFFF_FFFF, value >> 60))
 }
 
-/// `(logical_addr, physical_block, length)` of a FILE_EXTENT record.
-pub(crate) fn parse_file_extent(key: &[u8], value: &[u8]) -> Result<(u64, u64, u64)> {
+/// `(logical_addr, physical_block, length)` of a FILE_EXTENT record. A sealed volume's file-extent
+/// tree uses the same two 16-byte layouts, keyed on the plain private id.
+pub(crate) fn parse_file_extent(key: &[u8], value: &[u8]) -> Result<Run> {
     let logical = u64_at(key, 8)?;
     let length = u64_at(value, 0)? & 0x00FF_FFFF_FFFF_FFFF;
     let physical = u64_at(value, 8)?;
@@ -82,7 +126,12 @@ fn parse_inode(value: &[u8]) -> Result<Inode> {
     Ok(Inode {
         private_id: u64_at(value, 8)?,
         bsd_flags: u32_at(value, 68)?,
+        nlink: u32_at(value, 56)?,
+        uid: u32_at(value, 72)?,
+        gid: u32_at(value, 76)?,
+        mode: u16_at(value, 80)?,
         size: dstream_size(value)?,
+        uncompressed_size: u64_at(value, 84).unwrap_or(0),
     })
 }
 
@@ -125,9 +174,12 @@ fn dstream_size(value: &[u8]) -> Result<Option<u64>> {
 impl Catalog {
     pub fn new() -> Catalog {
         Catalog {
-            drecs: HashMap::new(),
+            drecs: BTreeMap::new(),
             inodes: HashMap::new(),
-            decmpfs: HashSet::new(),
+            decmpfs: HashMap::new(),
+            forks: HashMap::new(),
+            symlinks: HashMap::new(),
+            extents: HashMap::new(),
         }
     }
 
@@ -146,13 +198,88 @@ impl Catalog {
             }
             TYPE_XATTR => {
                 let (owner, name) = parse_xattr_name(key)?;
-                if name == "com.apple.decmpfs" {
-                    self.decmpfs.insert(owner);
+                if name == DECMPFS_XATTR {
+                    // A value with neither flag is one this reader cannot place; the file still
+                    // counts as compressed, and reading it fails.
+                    match parse_xattr_value(value)? {
+                        Some(xattr) => self.decmpfs.insert(owner, xattr),
+                        None => self.decmpfs.insert(owner, Xattr::Embedded(Vec::new())),
+                    };
+                }
+                if name == FORK_XATTR
+                    && let Some(xattr) = parse_xattr_value(value)?
+                {
+                    self.forks.insert(owner, xattr);
+                }
+                if name == SYMLINK_XATTR {
+                    // j_xattr_val: flags(2), data_len(2), then the data when it is embedded. A
+                    // symlink target in a separate stream would be unusual; it stays unread.
+                    if u16_at(value, 0)? & XATTR_DATA_EMBEDDED != 0 {
+                        let length = u16_at(value, 2)? as usize;
+                        let target = sub(value, 4, length)?;
+                        let target = target.strip_suffix(&[0]).unwrap_or(target);
+                        self.symlinks.insert(owner, target.to_vec());
+                    }
                 }
             }
+            TYPE_FILE_EXTENT => self.insert_extent(oid, key, value)?,
             _ => {}
         }
         Ok(())
+    }
+
+    /// Record one file-extent record of the file with private id `private_id`. The file-system tree
+    /// carries them on an ordinary volume, the file-extent tree on a sealed one.
+    pub fn insert_extent(&mut self, private_id: u64, key: &[u8], value: &[u8]) -> Result<()> {
+        let run = parse_file_extent(key, value)?;
+        self.extents.entry(private_id).or_default().push(run);
+        Ok(())
+    }
+
+    pub fn inode(&self, oid: u64) -> Option<&Inode> {
+        self.inodes.get(&oid)
+    }
+
+    /// The inode a directory entry `name` of directory `parent` names.
+    pub fn child(&self, parent: u64, name: &str) -> Option<u64> {
+        self.drecs.get(&(parent, name.to_string())).copied()
+    }
+
+    /// The entries of directory `parent`, sorted by name, as `(name, inode number)`.
+    pub fn children(&self, parent: u64) -> Vec<(&str, u64)> {
+        let from = (parent, String::new());
+        self.drecs
+            .range(from..)
+            .take_while(|((owner, _), _)| *owner == parent)
+            .map(|((_, name), oid)| (name.as_str(), *oid))
+            .collect()
+    }
+
+    /// The `com.apple.decmpfs` attribute of `oid`.
+    pub fn decmpfs(&self, oid: u64) -> Option<&Xattr> {
+        self.decmpfs.get(&oid)
+    }
+
+    /// The decmpfs type of `oid`, when its attribute is in the record and long enough to say.
+    pub fn decmpfs_kind(&self, oid: u64) -> Option<u32> {
+        match self.decmpfs.get(&oid) {
+            Some(Xattr::Embedded(bytes)) => u32_at(bytes, 4).ok(),
+            _ => None,
+        }
+    }
+
+    /// The `com.apple.ResourceFork` attribute of `oid`.
+    pub fn fork(&self, oid: u64) -> Option<&Xattr> {
+        self.forks.get(&oid)
+    }
+
+    pub fn symlink_target(&self, oid: u64) -> Option<&[u8]> {
+        self.symlinks.get(&oid).map(Vec::as_slice)
+    }
+
+    /// The runs recorded for a file's data stream, in the order the tree held them.
+    pub fn runs(&self, private_id: u64) -> Vec<Run> {
+        self.extents.get(&private_id).cloned().unwrap_or_default()
     }
 
     /// Walk a `/`-separated path from the root directory to its inode.
@@ -173,7 +300,39 @@ impl Catalog {
 
     /// Whether the file at `oid` with `inode` is decmpfs-compressed and must not be edited raw.
     pub fn compressed(&self, oid: u64, inode: &Inode) -> bool {
-        inode.bsd_flags & UF_COMPRESSED != 0 || self.decmpfs.contains(&oid)
+        inode.bsd_flags & UF_COMPRESSED != 0 || self.decmpfs.contains_key(&oid)
+    }
+}
+
+#[cfg(test)]
+impl Catalog {
+    /// Add a bare inode, and a directory entry for it under `parent` when `entry` names one.
+    pub(crate) fn add_for_test(
+        &mut self,
+        oid: u64,
+        mode: u16,
+        entry: Option<(u64, &str)>,
+        link: Option<&str>,
+    ) {
+        self.inodes.insert(
+            oid,
+            Inode {
+                private_id: oid,
+                bsd_flags: 0,
+                nlink: 1,
+                uid: 0,
+                gid: 0,
+                mode,
+                size: None,
+                uncompressed_size: 0,
+            },
+        );
+        if let Some((parent, name)) = entry {
+            self.drecs.insert((parent, name.to_string()), oid);
+        }
+        if let Some(target) = link {
+            self.symlinks.insert(oid, target.as_bytes().to_vec());
+        }
     }
 }
 

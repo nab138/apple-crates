@@ -299,7 +299,10 @@ pub struct Asset {
     pub size: Option<u64>,
     pub download_token: Option<Vec<u8>>,
     pub content_base_url: Option<String>,
+    pub record_id: Option<RecordIdentifier>,
+    pub upload_receipt: Option<String>,
     pub protection_info: Option<ProtectionInfo>,
+    pub reference_signature: Option<Vec<u8>>,
 }
 
 impl<'a> MessageRead<'a> for Asset {
@@ -311,7 +314,10 @@ impl<'a> MessageRead<'a> for Asset {
                 Ok(32) => msg.size = Some(r.read_uint64(bytes)?),
                 Ok(42) => msg.download_token = Some(r.read_bytes(bytes)?.to_owned()),
                 Ok(66) => msg.content_base_url = Some(r.read_string(bytes)?.to_owned()),
+                Ok(82) => msg.record_id = Some(r.read_message::<RecordIdentifier>(bytes)?),
+                Ok(90) => msg.upload_receipt = Some(r.read_string(bytes)?.to_owned()),
                 Ok(122) => msg.protection_info = Some(r.read_message::<ProtectionInfo>(bytes)?),
+                Ok(138) => msg.reference_signature = Some(r.read_bytes(bytes)?.to_owned()),
                 Ok(t) => { r.read_unknown(bytes, t)?; }
                 Err(e) => return Err(e),
             }
@@ -327,7 +333,10 @@ impl MessageWrite for Asset {
         + self.size.as_ref().map_or(0, |m| 1 + sizeof_varint(*(m) as u64))
         + self.download_token.as_ref().map_or(0, |m| 1 + sizeof_len((m).len()))
         + self.content_base_url.as_ref().map_or(0, |m| 1 + sizeof_len((m).len()))
+        + self.record_id.as_ref().map_or(0, |m| 1 + sizeof_len((m).get_size()))
+        + self.upload_receipt.as_ref().map_or(0, |m| 1 + sizeof_len((m).len()))
         + self.protection_info.as_ref().map_or(0, |m| 1 + sizeof_len((m).get_size()))
+        + self.reference_signature.as_ref().map_or(0, |m| 2 + sizeof_len((m).len()))
     }
 
     fn write_message<W: WriterBackend>(&self, w: &mut Writer<W>) -> Result<()> {
@@ -335,7 +344,42 @@ impl MessageWrite for Asset {
         if let Some(ref s) = self.size { w.write_with_tag(32, |w| w.write_uint64(*s))?; }
         if let Some(ref s) = self.download_token { w.write_with_tag(42, |w| w.write_bytes(&**s))?; }
         if let Some(ref s) = self.content_base_url { w.write_with_tag(66, |w| w.write_string(&**s))?; }
+        if let Some(ref s) = self.record_id { w.write_with_tag(82, |w| w.write_message(s))?; }
+        if let Some(ref s) = self.upload_receipt { w.write_with_tag(90, |w| w.write_string(&**s))?; }
         if let Some(ref s) = self.protection_info { w.write_with_tag(122, |w| w.write_message(s))?; }
+        if let Some(ref s) = self.reference_signature { w.write_with_tag(138, |w| w.write_bytes(&**s))?; }
+        Ok(())
+    }
+}
+
+#[allow(clippy::derive_partial_eq_without_eq)]
+#[derive(Debug, Default, PartialEq, Clone)]
+pub struct Date {
+    pub time: Option<f64>,
+}
+
+impl<'a> MessageRead<'a> for Date {
+    fn from_reader(r: &mut BytesReader, bytes: &'a [u8]) -> Result<Self> {
+        let mut msg = Self::default();
+        while !r.is_eof() {
+            match r.next_tag(bytes) {
+                Ok(9) => msg.time = Some(r.read_double(bytes)?),
+                Ok(t) => { r.read_unknown(bytes, t)?; }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(msg)
+    }
+}
+
+impl MessageWrite for Date {
+    fn get_size(&self) -> usize {
+        0
+        + self.time.as_ref().map_or(0, |_| 1 + 8)
+    }
+
+    fn write_message<W: WriterBackend>(&self, w: &mut Writer<W>) -> Result<()> {
+        if let Some(ref s) = self.time { w.write_with_tag(9, |w| w.write_double(*s))?; }
         Ok(())
     }
 }
@@ -346,6 +390,8 @@ pub struct RecordFieldValue {
     pub type_pb: Option<i32>,
     pub bytes_value: Option<Vec<u8>>,
     pub signed_value: Option<i64>,
+    pub double_value: Option<f64>,
+    pub date_value: Option<Date>,
     pub string_value: Option<Vec<u8>>,
     pub reference_value: Option<Reference>,
     pub asset_value: Option<Asset>,
@@ -360,6 +406,8 @@ impl<'a> MessageRead<'a> for RecordFieldValue {
                 Ok(8) => msg.type_pb = Some(r.read_int32(bytes)?),
                 Ok(18) => msg.bytes_value = Some(r.read_bytes(bytes)?.to_owned()),
                 Ok(32) => msg.signed_value = Some(r.read_int64(bytes)?),
+                Ok(41) => msg.double_value = Some(r.read_double(bytes)?),
+                Ok(50) => msg.date_value = Some(r.read_message::<Date>(bytes)?),
                 Ok(58) => msg.string_value = Some(r.read_bytes(bytes)?.to_owned()),
                 Ok(74) => msg.reference_value = Some(r.read_message::<Reference>(bytes)?),
                 Ok(82) => msg.asset_value = Some(r.read_message::<Asset>(bytes)?),
@@ -378,6 +426,8 @@ impl MessageWrite for RecordFieldValue {
         + self.type_pb.as_ref().map_or(0, |m| 1 + sizeof_varint(*(m) as u64))
         + self.bytes_value.as_ref().map_or(0, |m| 1 + sizeof_len((m).len()))
         + self.signed_value.as_ref().map_or(0, |m| 1 + sizeof_varint(*(m) as u64))
+        + self.double_value.as_ref().map_or(0, |_| 1 + 8)
+        + self.date_value.as_ref().map_or(0, |m| 1 + sizeof_len((m).get_size()))
         + self.string_value.as_ref().map_or(0, |m| 1 + sizeof_len((m).len()))
         + self.reference_value.as_ref().map_or(0, |m| 1 + sizeof_len((m).get_size()))
         + self.asset_value.as_ref().map_or(0, |m| 1 + sizeof_len((m).get_size()))
@@ -388,6 +438,8 @@ impl MessageWrite for RecordFieldValue {
         if let Some(ref s) = self.type_pb { w.write_with_tag(8, |w| w.write_int32(*s))?; }
         if let Some(ref s) = self.bytes_value { w.write_with_tag(18, |w| w.write_bytes(&**s))?; }
         if let Some(ref s) = self.signed_value { w.write_with_tag(32, |w| w.write_int64(*s))?; }
+        if let Some(ref s) = self.double_value { w.write_with_tag(41, |w| w.write_double(*s))?; }
+        if let Some(ref s) = self.date_value { w.write_with_tag(50, |w| w.write_message(s))?; }
         if let Some(ref s) = self.string_value { w.write_with_tag(58, |w| w.write_bytes(&**s))?; }
         if let Some(ref s) = self.reference_value { w.write_with_tag(74, |w| w.write_message(s))?; }
         if let Some(ref s) = self.asset_value { w.write_with_tag(82, |w| w.write_message(s))?; }
@@ -435,10 +487,12 @@ impl MessageWrite for RecordField {
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Debug, Default, PartialEq, Clone)]
 pub struct Record {
+    pub etag: Option<String>,
     pub record_identifier: Option<RecordIdentifier>,
     pub type_pb: Option<Name>,
     pub record_field: Vec<RecordField>,
     pub protection_info: Option<ProtectionInfo>,
+    pub pcs_key: Option<Vec<u8>>,
 }
 
 impl<'a> MessageRead<'a> for Record {
@@ -446,10 +500,12 @@ impl<'a> MessageRead<'a> for Record {
         let mut msg = Self::default();
         while !r.is_eof() {
             match r.next_tag(bytes) {
+                Ok(10) => msg.etag = Some(r.read_string(bytes)?.to_owned()),
                 Ok(18) => msg.record_identifier = Some(r.read_message::<RecordIdentifier>(bytes)?),
                 Ok(26) => msg.type_pb = Some(r.read_message::<Name>(bytes)?),
                 Ok(58) => msg.record_field.push(r.read_message::<RecordField>(bytes)?),
                 Ok(106) => msg.protection_info = Some(r.read_message::<ProtectionInfo>(bytes)?),
+                Ok(194) => msg.pcs_key = Some(r.read_bytes(bytes)?.to_owned()),
                 Ok(t) => { r.read_unknown(bytes, t)?; }
                 Err(e) => return Err(e),
             }
@@ -461,17 +517,393 @@ impl<'a> MessageRead<'a> for Record {
 impl MessageWrite for Record {
     fn get_size(&self) -> usize {
         0
+        + self.etag.as_ref().map_or(0, |m| 1 + sizeof_len((m).len()))
         + self.record_identifier.as_ref().map_or(0, |m| 1 + sizeof_len((m).get_size()))
         + self.type_pb.as_ref().map_or(0, |m| 1 + sizeof_len((m).get_size()))
         + self.record_field.iter().map(|s| 1 + sizeof_len((s).get_size())).sum::<usize>()
         + self.protection_info.as_ref().map_or(0, |m| 1 + sizeof_len((m).get_size()))
+        + self.pcs_key.as_ref().map_or(0, |m| 2 + sizeof_len((m).len()))
     }
 
     fn write_message<W: WriterBackend>(&self, w: &mut Writer<W>) -> Result<()> {
+        if let Some(ref s) = self.etag { w.write_with_tag(10, |w| w.write_string(&**s))?; }
         if let Some(ref s) = self.record_identifier { w.write_with_tag(18, |w| w.write_message(s))?; }
         if let Some(ref s) = self.type_pb { w.write_with_tag(26, |w| w.write_message(s))?; }
         for s in &self.record_field { w.write_with_tag(58, |w| w.write_message(s))?; }
         if let Some(ref s) = self.protection_info { w.write_with_tag(106, |w| w.write_message(s))?; }
+        if let Some(ref s) = self.pcs_key { w.write_with_tag(194, |w| w.write_bytes(&**s))?; }
+        Ok(())
+    }
+}
+
+#[allow(clippy::derive_partial_eq_without_eq)]
+#[derive(Debug, Default, PartialEq, Clone)]
+pub struct RecordSaveRequest {
+    pub record: Option<Record>,
+    pub merge: Option<bool>,
+    pub fields_to_delete_if_exist_on_merge: Vec<String>,
+    pub save_semantics: Option<u32>,
+    pub zone_protection_info_tag: Option<String>,
+    pub record_protection_info_tag: Option<String>,
+}
+
+impl<'a> MessageRead<'a> for RecordSaveRequest {
+    fn from_reader(r: &mut BytesReader, bytes: &'a [u8]) -> Result<Self> {
+        let mut msg = Self::default();
+        while !r.is_eof() {
+            match r.next_tag(bytes) {
+                Ok(10) => msg.record = Some(r.read_message::<Record>(bytes)?),
+                Ok(16) => msg.merge = Some(r.read_bool(bytes)?),
+                Ok(26) => msg.fields_to_delete_if_exist_on_merge.push(r.read_string(bytes)?.to_owned()),
+                Ok(48) => msg.save_semantics = Some(r.read_uint32(bytes)?),
+                Ok(58) => msg.zone_protection_info_tag = Some(r.read_string(bytes)?.to_owned()),
+                Ok(66) => msg.record_protection_info_tag = Some(r.read_string(bytes)?.to_owned()),
+                Ok(t) => { r.read_unknown(bytes, t)?; }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(msg)
+    }
+}
+
+impl MessageWrite for RecordSaveRequest {
+    fn get_size(&self) -> usize {
+        0
+        + self.record.as_ref().map_or(0, |m| 1 + sizeof_len((m).get_size()))
+        + self.merge.as_ref().map_or(0, |m| 1 + sizeof_varint(*(m) as u64))
+        + self.fields_to_delete_if_exist_on_merge.iter().map(|s| 1 + sizeof_len((s).len())).sum::<usize>()
+        + self.save_semantics.as_ref().map_or(0, |m| 1 + sizeof_varint(*(m) as u64))
+        + self.zone_protection_info_tag.as_ref().map_or(0, |m| 1 + sizeof_len((m).len()))
+        + self.record_protection_info_tag.as_ref().map_or(0, |m| 1 + sizeof_len((m).len()))
+    }
+
+    fn write_message<W: WriterBackend>(&self, w: &mut Writer<W>) -> Result<()> {
+        if let Some(ref s) = self.record { w.write_with_tag(10, |w| w.write_message(s))?; }
+        if let Some(ref s) = self.merge { w.write_with_tag(16, |w| w.write_bool(*s))?; }
+        for s in &self.fields_to_delete_if_exist_on_merge { w.write_with_tag(26, |w| w.write_string(&**s))?; }
+        if let Some(ref s) = self.save_semantics { w.write_with_tag(48, |w| w.write_uint32(*s))?; }
+        if let Some(ref s) = self.zone_protection_info_tag { w.write_with_tag(58, |w| w.write_string(&**s))?; }
+        if let Some(ref s) = self.record_protection_info_tag { w.write_with_tag(66, |w| w.write_string(&**s))?; }
+        Ok(())
+    }
+}
+
+#[allow(clippy::derive_partial_eq_without_eq)]
+#[derive(Debug, Default, PartialEq, Clone)]
+pub struct AssetUploadData {
+    pub container: Option<String>,
+    pub sig: Option<Vec<u8>>,
+    pub size: Option<u32>,
+    pub host: Option<String>,
+    pub dsid: Option<String>,
+    pub associated_record: Option<RecordIdentifier>,
+    pub ford_sig: Option<Vec<u8>>,
+}
+
+impl<'a> MessageRead<'a> for AssetUploadData {
+    fn from_reader(r: &mut BytesReader, bytes: &'a [u8]) -> Result<Self> {
+        let mut msg = Self::default();
+        while !r.is_eof() {
+            match r.next_tag(bytes) {
+                Ok(10) => msg.container = Some(r.read_string(bytes)?.to_owned()),
+                Ok(18) => msg.sig = Some(r.read_bytes(bytes)?.to_owned()),
+                Ok(32) => msg.size = Some(r.read_uint32(bytes)?),
+                Ok(66) => msg.host = Some(r.read_string(bytes)?.to_owned()),
+                Ok(74) => msg.dsid = Some(r.read_string(bytes)?.to_owned()),
+                Ok(82) => msg.associated_record = Some(r.read_message::<RecordIdentifier>(bytes)?),
+                Ok(138) => msg.ford_sig = Some(r.read_bytes(bytes)?.to_owned()),
+                Ok(t) => { r.read_unknown(bytes, t)?; }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(msg)
+    }
+}
+
+impl MessageWrite for AssetUploadData {
+    fn get_size(&self) -> usize {
+        0
+        + self.container.as_ref().map_or(0, |m| 1 + sizeof_len((m).len()))
+        + self.sig.as_ref().map_or(0, |m| 1 + sizeof_len((m).len()))
+        + self.size.as_ref().map_or(0, |m| 1 + sizeof_varint(*(m) as u64))
+        + self.host.as_ref().map_or(0, |m| 1 + sizeof_len((m).len()))
+        + self.dsid.as_ref().map_or(0, |m| 1 + sizeof_len((m).len()))
+        + self.associated_record.as_ref().map_or(0, |m| 1 + sizeof_len((m).get_size()))
+        + self.ford_sig.as_ref().map_or(0, |m| 2 + sizeof_len((m).len()))
+    }
+
+    fn write_message<W: WriterBackend>(&self, w: &mut Writer<W>) -> Result<()> {
+        if let Some(ref s) = self.container { w.write_with_tag(10, |w| w.write_string(&**s))?; }
+        if let Some(ref s) = self.sig { w.write_with_tag(18, |w| w.write_bytes(&**s))?; }
+        if let Some(ref s) = self.size { w.write_with_tag(32, |w| w.write_uint32(*s))?; }
+        if let Some(ref s) = self.host { w.write_with_tag(66, |w| w.write_string(&**s))?; }
+        if let Some(ref s) = self.dsid { w.write_with_tag(74, |w| w.write_string(&**s))?; }
+        if let Some(ref s) = self.associated_record { w.write_with_tag(82, |w| w.write_message(s))?; }
+        if let Some(ref s) = self.ford_sig { w.write_with_tag(138, |w| w.write_bytes(&**s))?; }
+        Ok(())
+    }
+}
+
+#[allow(clippy::derive_partial_eq_without_eq)]
+#[derive(Debug, Default, PartialEq, Clone)]
+pub struct AssetUploadName {
+    pub name: Option<String>,
+}
+
+impl<'a> MessageRead<'a> for AssetUploadName {
+    fn from_reader(r: &mut BytesReader, bytes: &'a [u8]) -> Result<Self> {
+        let mut msg = Self::default();
+        while !r.is_eof() {
+            match r.next_tag(bytes) {
+                Ok(10) => msg.name = Some(r.read_string(bytes)?.to_owned()),
+                Ok(t) => { r.read_unknown(bytes, t)?; }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(msg)
+    }
+}
+
+impl MessageWrite for AssetUploadName {
+    fn get_size(&self) -> usize {
+        0
+        + self.name.as_ref().map_or(0, |m| 1 + sizeof_len((m).len()))
+    }
+
+    fn write_message<W: WriterBackend>(&self, w: &mut Writer<W>) -> Result<()> {
+        if let Some(ref s) = self.name { w.write_with_tag(10, |w| w.write_string(&**s))?; }
+        Ok(())
+    }
+}
+
+#[allow(clippy::derive_partial_eq_without_eq)]
+#[derive(Debug, Default, PartialEq, Clone)]
+pub struct AssetUploadAsset {
+    pub name: Option<AssetUploadName>,
+    pub data: Option<AssetUploadData>,
+}
+
+impl<'a> MessageRead<'a> for AssetUploadAsset {
+    fn from_reader(r: &mut BytesReader, bytes: &'a [u8]) -> Result<Self> {
+        let mut msg = Self::default();
+        while !r.is_eof() {
+            match r.next_tag(bytes) {
+                Ok(10) => msg.name = Some(r.read_message::<AssetUploadName>(bytes)?),
+                Ok(18) => msg.data = Some(r.read_message::<AssetUploadData>(bytes)?),
+                Ok(t) => { r.read_unknown(bytes, t)?; }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(msg)
+    }
+}
+
+impl MessageWrite for AssetUploadAsset {
+    fn get_size(&self) -> usize {
+        0
+        + self.name.as_ref().map_or(0, |m| 1 + sizeof_len((m).get_size()))
+        + self.data.as_ref().map_or(0, |m| 1 + sizeof_len((m).get_size()))
+    }
+
+    fn write_message<W: WriterBackend>(&self, w: &mut Writer<W>) -> Result<()> {
+        if let Some(ref s) = self.name { w.write_with_tag(10, |w| w.write_message(s))?; }
+        if let Some(ref s) = self.data { w.write_with_tag(18, |w| w.write_message(s))?; }
+        Ok(())
+    }
+}
+
+#[allow(clippy::derive_partial_eq_without_eq)]
+#[derive(Debug, Default, PartialEq, Clone)]
+pub struct AssetUpload {
+    pub record: Option<RecordIdentifier>,
+    pub record_type: Option<Name>,
+    pub asset: Option<AssetUploadAsset>,
+}
+
+impl<'a> MessageRead<'a> for AssetUpload {
+    fn from_reader(r: &mut BytesReader, bytes: &'a [u8]) -> Result<Self> {
+        let mut msg = Self::default();
+        while !r.is_eof() {
+            match r.next_tag(bytes) {
+                Ok(10) => msg.record = Some(r.read_message::<RecordIdentifier>(bytes)?),
+                Ok(18) => msg.record_type = Some(r.read_message::<Name>(bytes)?),
+                Ok(26) => msg.asset = Some(r.read_message::<AssetUploadAsset>(bytes)?),
+                Ok(t) => { r.read_unknown(bytes, t)?; }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(msg)
+    }
+}
+
+impl MessageWrite for AssetUpload {
+    fn get_size(&self) -> usize {
+        0
+        + self.record.as_ref().map_or(0, |m| 1 + sizeof_len((m).get_size()))
+        + self.record_type.as_ref().map_or(0, |m| 1 + sizeof_len((m).get_size()))
+        + self.asset.as_ref().map_or(0, |m| 1 + sizeof_len((m).get_size()))
+    }
+
+    fn write_message<W: WriterBackend>(&self, w: &mut Writer<W>) -> Result<()> {
+        if let Some(ref s) = self.record { w.write_with_tag(10, |w| w.write_message(s))?; }
+        if let Some(ref s) = self.record_type { w.write_with_tag(18, |w| w.write_message(s))?; }
+        if let Some(ref s) = self.asset { w.write_with_tag(26, |w| w.write_message(s))?; }
+        Ok(())
+    }
+}
+
+#[allow(clippy::derive_partial_eq_without_eq)]
+#[derive(Debug, Default, PartialEq, Clone)]
+pub struct AssetUploadTokenRetrieveRequest {
+    pub asset_upload: Vec<AssetUpload>,
+    pub header: Vec<NamedHeader>,
+    pub authorize_put: Option<Vec<u8>>,
+    pub unk1: Option<i32>,
+}
+
+impl<'a> MessageRead<'a> for AssetUploadTokenRetrieveRequest {
+    fn from_reader(r: &mut BytesReader, bytes: &'a [u8]) -> Result<Self> {
+        let mut msg = Self::default();
+        while !r.is_eof() {
+            match r.next_tag(bytes) {
+                Ok(34) => msg.asset_upload.push(r.read_message::<AssetUpload>(bytes)?),
+                Ok(42) => msg.header.push(r.read_message::<NamedHeader>(bytes)?),
+                Ok(50) => msg.authorize_put = Some(r.read_bytes(bytes)?.to_owned()),
+                Ok(64) => msg.unk1 = Some(r.read_int32(bytes)?),
+                Ok(t) => { r.read_unknown(bytes, t)?; }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(msg)
+    }
+}
+
+impl MessageWrite for AssetUploadTokenRetrieveRequest {
+    fn get_size(&self) -> usize {
+        0
+        + self.asset_upload.iter().map(|s| 1 + sizeof_len((s).get_size())).sum::<usize>()
+        + self.header.iter().map(|s| 1 + sizeof_len((s).get_size())).sum::<usize>()
+        + self.authorize_put.as_ref().map_or(0, |m| 1 + sizeof_len((m).len()))
+        + self.unk1.as_ref().map_or(0, |m| 1 + sizeof_varint(*(m) as u64))
+    }
+
+    fn write_message<W: WriterBackend>(&self, w: &mut Writer<W>) -> Result<()> {
+        for s in &self.asset_upload { w.write_with_tag(34, |w| w.write_message(s))?; }
+        for s in &self.header { w.write_with_tag(42, |w| w.write_message(s))?; }
+        if let Some(ref s) = self.authorize_put { w.write_with_tag(50, |w| w.write_bytes(&**s))?; }
+        if let Some(ref s) = self.unk1 { w.write_with_tag(64, |w| w.write_int32(*s))?; }
+        Ok(())
+    }
+}
+
+#[allow(clippy::derive_partial_eq_without_eq)]
+#[derive(Debug, Default, PartialEq, Clone)]
+pub struct AssetUploadInfo {
+    pub encoded_inner_proto: Option<String>,
+    pub asset: Option<AssetUploadData>,
+    pub expiry_timestamp: Option<u64>,
+}
+
+impl<'a> MessageRead<'a> for AssetUploadInfo {
+    fn from_reader(r: &mut BytesReader, bytes: &'a [u8]) -> Result<Self> {
+        let mut msg = Self::default();
+        while !r.is_eof() {
+            match r.next_tag(bytes) {
+                Ok(10) => msg.encoded_inner_proto = Some(r.read_string(bytes)?.to_owned()),
+                Ok(18) => msg.asset = Some(r.read_message::<AssetUploadData>(bytes)?),
+                Ok(24) => msg.expiry_timestamp = Some(r.read_uint64(bytes)?),
+                Ok(t) => { r.read_unknown(bytes, t)?; }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(msg)
+    }
+}
+
+impl MessageWrite for AssetUploadInfo {
+    fn get_size(&self) -> usize {
+        0
+        + self.encoded_inner_proto.as_ref().map_or(0, |m| 1 + sizeof_len((m).len()))
+        + self.asset.as_ref().map_or(0, |m| 1 + sizeof_len((m).get_size()))
+        + self.expiry_timestamp.as_ref().map_or(0, |m| 1 + sizeof_varint(*(m) as u64))
+    }
+
+    fn write_message<W: WriterBackend>(&self, w: &mut Writer<W>) -> Result<()> {
+        if let Some(ref s) = self.encoded_inner_proto { w.write_with_tag(10, |w| w.write_string(&**s))?; }
+        if let Some(ref s) = self.asset { w.write_with_tag(18, |w| w.write_message(s))?; }
+        if let Some(ref s) = self.expiry_timestamp { w.write_with_tag(24, |w| w.write_uint64(*s))?; }
+        Ok(())
+    }
+}
+
+#[allow(clippy::derive_partial_eq_without_eq)]
+#[derive(Debug, Default, PartialEq, Clone)]
+pub struct AssetUploadTokenRetrieveResponse {
+    pub asset_info: Vec<AssetUploadInfo>,
+    pub upload_info: Option<Vec<u8>>,
+    pub header: Vec<NamedHeader>,
+}
+
+impl<'a> MessageRead<'a> for AssetUploadTokenRetrieveResponse {
+    fn from_reader(r: &mut BytesReader, bytes: &'a [u8]) -> Result<Self> {
+        let mut msg = Self::default();
+        while !r.is_eof() {
+            match r.next_tag(bytes) {
+                Ok(18) => msg.asset_info.push(r.read_message::<AssetUploadInfo>(bytes)?),
+                Ok(26) => msg.upload_info = Some(r.read_bytes(bytes)?.to_owned()),
+                Ok(34) => msg.header.push(r.read_message::<NamedHeader>(bytes)?),
+                Ok(t) => { r.read_unknown(bytes, t)?; }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(msg)
+    }
+}
+
+impl MessageWrite for AssetUploadTokenRetrieveResponse {
+    fn get_size(&self) -> usize {
+        0
+        + self.asset_info.iter().map(|s| 1 + sizeof_len((s).get_size())).sum::<usize>()
+        + self.upload_info.as_ref().map_or(0, |m| 1 + sizeof_len((m).len()))
+        + self.header.iter().map(|s| 1 + sizeof_len((s).get_size())).sum::<usize>()
+    }
+
+    fn write_message<W: WriterBackend>(&self, w: &mut Writer<W>) -> Result<()> {
+        for s in &self.asset_info { w.write_with_tag(18, |w| w.write_message(s))?; }
+        if let Some(ref s) = self.upload_info { w.write_with_tag(26, |w| w.write_bytes(&**s))?; }
+        for s in &self.header { w.write_with_tag(34, |w| w.write_message(s))?; }
+        Ok(())
+    }
+}
+
+#[allow(clippy::derive_partial_eq_without_eq)]
+#[derive(Debug, Default, PartialEq, Clone)]
+pub struct RecordDeleteRequest {
+    pub record: Option<RecordIdentifier>,
+}
+
+impl<'a> MessageRead<'a> for RecordDeleteRequest {
+    fn from_reader(r: &mut BytesReader, bytes: &'a [u8]) -> Result<Self> {
+        let mut msg = Self::default();
+        while !r.is_eof() {
+            match r.next_tag(bytes) {
+                Ok(10) => msg.record = Some(r.read_message::<RecordIdentifier>(bytes)?),
+                Ok(t) => { r.read_unknown(bytes, t)?; }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(msg)
+    }
+}
+
+impl MessageWrite for RecordDeleteRequest {
+    fn get_size(&self) -> usize {
+        0
+        + self.record.as_ref().map_or(0, |m| 1 + sizeof_len((m).get_size()))
+    }
+
+    fn write_message<W: WriterBackend>(&self, w: &mut Writer<W>) -> Result<()> {
+        if let Some(ref s) = self.record { w.write_with_tag(10, |w| w.write_message(s))?; }
         Ok(())
     }
 }
@@ -1038,9 +1470,12 @@ pub struct RequestOperation {
     pub header: Option<RequestOperationHeader>,
     pub operation: Option<Operation>,
     pub zone_retrieve_request: Option<ZoneRetrieveRequest>,
+    pub record_save_request: Option<RecordSaveRequest>,
     pub record_retrieve_request: Option<RecordRetrieveRequest>,
     pub record_retrieve_changes_request: Option<RecordRetrieveChangesRequest>,
+    pub record_delete_request: Option<RecordDeleteRequest>,
     pub query_retrieve_request: Option<QueryRetrieveRequest>,
+    pub asset_upload_token_retrieve_request: Option<AssetUploadTokenRetrieveRequest>,
     pub token_registration_body: Option<TokenRegistrationBody>,
     pub code_function_invoke_request: Option<CodeFunctionInvokeRequest>,
 }
@@ -1053,9 +1488,12 @@ impl<'a> MessageRead<'a> for RequestOperation {
                 Ok(10) => msg.header = Some(r.read_message::<RequestOperationHeader>(bytes)?),
                 Ok(18) => msg.operation = Some(r.read_message::<Operation>(bytes)?),
                 Ok(1610) => msg.zone_retrieve_request = Some(r.read_message::<ZoneRetrieveRequest>(bytes)?),
+                Ok(1682) => msg.record_save_request = Some(r.read_message::<RecordSaveRequest>(bytes)?),
                 Ok(1690) => msg.record_retrieve_request = Some(r.read_message::<RecordRetrieveRequest>(bytes)?),
                 Ok(1706) => msg.record_retrieve_changes_request = Some(r.read_message::<RecordRetrieveChangesRequest>(bytes)?),
+                Ok(1714) => msg.record_delete_request = Some(r.read_message::<RecordDeleteRequest>(bytes)?),
                 Ok(1762) => msg.query_retrieve_request = Some(r.read_message::<QueryRetrieveRequest>(bytes)?),
+                Ok(1842) => msg.asset_upload_token_retrieve_request = Some(r.read_message::<AssetUploadTokenRetrieveRequest>(bytes)?),
                 Ok(6402) => msg.token_registration_body = Some(r.read_message::<TokenRegistrationBody>(bytes)?),
                 Ok(8810) => msg.code_function_invoke_request = Some(r.read_message::<CodeFunctionInvokeRequest>(bytes)?),
                 Ok(t) => { r.read_unknown(bytes, t)?; }
@@ -1072,9 +1510,12 @@ impl MessageWrite for RequestOperation {
         + self.header.as_ref().map_or(0, |m| 1 + sizeof_len((m).get_size()))
         + self.operation.as_ref().map_or(0, |m| 1 + sizeof_len((m).get_size()))
         + self.zone_retrieve_request.as_ref().map_or(0, |m| 2 + sizeof_len((m).get_size()))
+        + self.record_save_request.as_ref().map_or(0, |m| 2 + sizeof_len((m).get_size()))
         + self.record_retrieve_request.as_ref().map_or(0, |m| 2 + sizeof_len((m).get_size()))
         + self.record_retrieve_changes_request.as_ref().map_or(0, |m| 2 + sizeof_len((m).get_size()))
+        + self.record_delete_request.as_ref().map_or(0, |m| 2 + sizeof_len((m).get_size()))
         + self.query_retrieve_request.as_ref().map_or(0, |m| 2 + sizeof_len((m).get_size()))
+        + self.asset_upload_token_retrieve_request.as_ref().map_or(0, |m| 2 + sizeof_len((m).get_size()))
         + self.token_registration_body.as_ref().map_or(0, |m| 2 + sizeof_len((m).get_size()))
         + self.code_function_invoke_request.as_ref().map_or(0, |m| 2 + sizeof_len((m).get_size()))
     }
@@ -1083,9 +1524,12 @@ impl MessageWrite for RequestOperation {
         if let Some(ref s) = self.header { w.write_with_tag(10, |w| w.write_message(s))?; }
         if let Some(ref s) = self.operation { w.write_with_tag(18, |w| w.write_message(s))?; }
         if let Some(ref s) = self.zone_retrieve_request { w.write_with_tag(1610, |w| w.write_message(s))?; }
+        if let Some(ref s) = self.record_save_request { w.write_with_tag(1682, |w| w.write_message(s))?; }
         if let Some(ref s) = self.record_retrieve_request { w.write_with_tag(1690, |w| w.write_message(s))?; }
         if let Some(ref s) = self.record_retrieve_changes_request { w.write_with_tag(1706, |w| w.write_message(s))?; }
+        if let Some(ref s) = self.record_delete_request { w.write_with_tag(1714, |w| w.write_message(s))?; }
         if let Some(ref s) = self.query_retrieve_request { w.write_with_tag(1762, |w| w.write_message(s))?; }
+        if let Some(ref s) = self.asset_upload_token_retrieve_request { w.write_with_tag(1842, |w| w.write_message(s))?; }
         if let Some(ref s) = self.token_registration_body { w.write_with_tag(6402, |w| w.write_message(s))?; }
         if let Some(ref s) = self.code_function_invoke_request { w.write_with_tag(8810, |w| w.write_message(s))?; }
         Ok(())
@@ -1200,7 +1644,6 @@ impl MessageWrite for ZoneMetadata {
 #[derive(Debug, Default, PartialEq, Clone)]
 pub struct RecordZone {
     pub metadata: Option<ZoneMetadata>,
-    pub zone: Option<RecordZoneIdentifier>,
 }
 
 impl<'a> MessageRead<'a> for RecordZone {
@@ -1209,7 +1652,6 @@ impl<'a> MessageRead<'a> for RecordZone {
         while !r.is_eof() {
             match r.next_tag(bytes) {
                 Ok(10) => msg.metadata = Some(r.read_message::<ZoneMetadata>(bytes)?),
-                Ok(18) => msg.zone = Some(r.read_message::<RecordZoneIdentifier>(bytes)?),
                 Ok(t) => { r.read_unknown(bytes, t)?; }
                 Err(e) => return Err(e),
             }
@@ -1222,12 +1664,10 @@ impl MessageWrite for RecordZone {
     fn get_size(&self) -> usize {
         0
         + self.metadata.as_ref().map_or(0, |m| 1 + sizeof_len((m).get_size()))
-        + self.zone.as_ref().map_or(0, |m| 1 + sizeof_len((m).get_size()))
     }
 
     fn write_message<W: WriterBackend>(&self, w: &mut Writer<W>) -> Result<()> {
         if let Some(ref s) = self.metadata { w.write_with_tag(10, |w| w.write_message(s))?; }
-        if let Some(ref s) = self.zone { w.write_with_tag(18, |w| w.write_message(s))?; }
         Ok(())
     }
 }
@@ -1367,6 +1807,9 @@ impl MessageWrite for QueryRetrieveResponse {
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Debug, Default, PartialEq, Clone)]
 pub struct RecordChange {
+    pub record_identifier: Option<RecordIdentifier>,
+    pub type_pb: Option<Name>,
+    pub change_type: Option<u32>,
     pub record: Option<Record>,
 }
 
@@ -1375,6 +1818,9 @@ impl<'a> MessageRead<'a> for RecordChange {
         let mut msg = Self::default();
         while !r.is_eof() {
             match r.next_tag(bytes) {
+                Ok(10) => msg.record_identifier = Some(r.read_message::<RecordIdentifier>(bytes)?),
+                Ok(26) => msg.type_pb = Some(r.read_message::<Name>(bytes)?),
+                Ok(32) => msg.change_type = Some(r.read_uint32(bytes)?),
                 Ok(42) => msg.record = Some(r.read_message::<Record>(bytes)?),
                 Ok(t) => { r.read_unknown(bytes, t)?; }
                 Err(e) => return Err(e),
@@ -1387,10 +1833,16 @@ impl<'a> MessageRead<'a> for RecordChange {
 impl MessageWrite for RecordChange {
     fn get_size(&self) -> usize {
         0
+        + self.record_identifier.as_ref().map_or(0, |m| 1 + sizeof_len((m).get_size()))
+        + self.type_pb.as_ref().map_or(0, |m| 1 + sizeof_len((m).get_size()))
+        + self.change_type.as_ref().map_or(0, |m| 1 + sizeof_varint(*(m) as u64))
         + self.record.as_ref().map_or(0, |m| 1 + sizeof_len((m).get_size()))
     }
 
     fn write_message<W: WriterBackend>(&self, w: &mut Writer<W>) -> Result<()> {
+        if let Some(ref s) = self.record_identifier { w.write_with_tag(10, |w| w.write_message(s))?; }
+        if let Some(ref s) = self.type_pb { w.write_with_tag(26, |w| w.write_message(s))?; }
+        if let Some(ref s) = self.change_type { w.write_with_tag(32, |w| w.write_uint32(*s))?; }
         if let Some(ref s) = self.record { w.write_with_tag(42, |w| w.write_message(s))?; }
         Ok(())
     }
@@ -1466,12 +1918,46 @@ impl MessageWrite for CodeFunctionInvokeResponse {
 
 #[allow(clippy::derive_partial_eq_without_eq)]
 #[derive(Debug, Default, PartialEq, Clone)]
+pub struct RecordSaveResponse {
+    pub server_fields: Option<Record>,
+}
+
+impl<'a> MessageRead<'a> for RecordSaveResponse {
+    fn from_reader(r: &mut BytesReader, bytes: &'a [u8]) -> Result<Self> {
+        let mut msg = Self::default();
+        while !r.is_eof() {
+            match r.next_tag(bytes) {
+                Ok(34) => msg.server_fields = Some(r.read_message::<Record>(bytes)?),
+                Ok(t) => { r.read_unknown(bytes, t)?; }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(msg)
+    }
+}
+
+impl MessageWrite for RecordSaveResponse {
+    fn get_size(&self) -> usize {
+        0
+        + self.server_fields.as_ref().map_or(0, |m| 1 + sizeof_len((m).get_size()))
+    }
+
+    fn write_message<W: WriterBackend>(&self, w: &mut Writer<W>) -> Result<()> {
+        if let Some(ref s) = self.server_fields { w.write_with_tag(34, |w| w.write_message(s))?; }
+        Ok(())
+    }
+}
+
+#[allow(clippy::derive_partial_eq_without_eq)]
+#[derive(Debug, Default, PartialEq, Clone)]
 pub struct ResponseOperation {
     pub result: Option<OperationResult>,
     pub zone_retrieve_response: Option<ZoneRetrieveResponse>,
+    pub record_save_response: Option<RecordSaveResponse>,
     pub record_retrieve_response: Option<RecordRetrieveResponse>,
     pub record_retrieve_changes_response: Option<RecordRetrieveChangesResponse>,
     pub query_retrieve_response: Option<QueryRetrieveResponse>,
+    pub asset_upload_token_retrieve_response: Option<AssetUploadTokenRetrieveResponse>,
     pub code_function_invoke_response: Option<CodeFunctionInvokeResponse>,
 }
 
@@ -1482,9 +1968,11 @@ impl<'a> MessageRead<'a> for ResponseOperation {
             match r.next_tag(bytes) {
                 Ok(26) => msg.result = Some(r.read_message::<OperationResult>(bytes)?),
                 Ok(1610) => msg.zone_retrieve_response = Some(r.read_message::<ZoneRetrieveResponse>(bytes)?),
+                Ok(1682) => msg.record_save_response = Some(r.read_message::<RecordSaveResponse>(bytes)?),
                 Ok(1690) => msg.record_retrieve_response = Some(r.read_message::<RecordRetrieveResponse>(bytes)?),
                 Ok(1706) => msg.record_retrieve_changes_response = Some(r.read_message::<RecordRetrieveChangesResponse>(bytes)?),
                 Ok(1762) => msg.query_retrieve_response = Some(r.read_message::<QueryRetrieveResponse>(bytes)?),
+                Ok(1842) => msg.asset_upload_token_retrieve_response = Some(r.read_message::<AssetUploadTokenRetrieveResponse>(bytes)?),
                 Ok(8810) => msg.code_function_invoke_response = Some(r.read_message::<CodeFunctionInvokeResponse>(bytes)?),
                 Ok(t) => { r.read_unknown(bytes, t)?; }
                 Err(e) => return Err(e),
@@ -1499,18 +1987,22 @@ impl MessageWrite for ResponseOperation {
         0
         + self.result.as_ref().map_or(0, |m| 1 + sizeof_len((m).get_size()))
         + self.zone_retrieve_response.as_ref().map_or(0, |m| 2 + sizeof_len((m).get_size()))
+        + self.record_save_response.as_ref().map_or(0, |m| 2 + sizeof_len((m).get_size()))
         + self.record_retrieve_response.as_ref().map_or(0, |m| 2 + sizeof_len((m).get_size()))
         + self.record_retrieve_changes_response.as_ref().map_or(0, |m| 2 + sizeof_len((m).get_size()))
         + self.query_retrieve_response.as_ref().map_or(0, |m| 2 + sizeof_len((m).get_size()))
+        + self.asset_upload_token_retrieve_response.as_ref().map_or(0, |m| 2 + sizeof_len((m).get_size()))
         + self.code_function_invoke_response.as_ref().map_or(0, |m| 2 + sizeof_len((m).get_size()))
     }
 
     fn write_message<W: WriterBackend>(&self, w: &mut Writer<W>) -> Result<()> {
         if let Some(ref s) = self.result { w.write_with_tag(26, |w| w.write_message(s))?; }
         if let Some(ref s) = self.zone_retrieve_response { w.write_with_tag(1610, |w| w.write_message(s))?; }
+        if let Some(ref s) = self.record_save_response { w.write_with_tag(1682, |w| w.write_message(s))?; }
         if let Some(ref s) = self.record_retrieve_response { w.write_with_tag(1690, |w| w.write_message(s))?; }
         if let Some(ref s) = self.record_retrieve_changes_response { w.write_with_tag(1706, |w| w.write_message(s))?; }
         if let Some(ref s) = self.query_retrieve_response { w.write_with_tag(1762, |w| w.write_message(s))?; }
+        if let Some(ref s) = self.asset_upload_token_retrieve_response { w.write_with_tag(1842, |w| w.write_message(s))?; }
         if let Some(ref s) = self.code_function_invoke_response { w.write_with_tag(8810, |w| w.write_message(s))?; }
         Ok(())
     }

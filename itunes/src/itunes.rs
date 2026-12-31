@@ -18,7 +18,7 @@ pub async fn http_session(
     client_bundle_info: BundleInformation,
 ) -> Result<HTTPSession, HTTPSessionCreationError> {
     let basic_http_session =
-        BasicHTTPSession::new(reqwest::Client::builder(), device, client_bundle_info)?;
+        BasicHTTPSession::new(reqwest::Client::builder, device, client_bundle_info)?;
 
     // https://init.itunes.apple.com/WebObjects/MZInit.woa/wa/initiateSession
     let url_bag_response = basic_http_session

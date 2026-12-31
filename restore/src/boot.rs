@@ -276,7 +276,12 @@ async fn enter_restore(
         ramdisk_size.as_deref().unwrap_or("(unknown)")
     );
     send_component(device, tree, identity, ticket, progress, "RestoreRamDisk").await?;
-    command(device, "getenv ramdisk-delay").await?;
+    // idevicerestore issues this before `ramdisk`; its value is unused. Like the other getenvs
+    // it is no reason to stop: a device that will not answer (an emulated iBoot stalls the
+    // command when the variable is unset) must not fail the restore.
+    if let Err(error) = command(device, "getenv ramdisk-delay").await {
+        log::debug!("getenv ramdisk-delay was not acknowledged: {error}");
+    }
     command(device, "ramdisk").await?;
     tokio::time::sleep(Duration::from_secs(2)).await;
 

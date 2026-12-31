@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::ops::Range;
 
 use crate::bytes::{sub, u16_at, u32_at};
 use crate::error::{ApfsError, Result};
@@ -11,16 +12,18 @@ const BTREE_INFO_SIZE: usize = 40;
 const BTNODE_ROOT: u16 = 0x0001;
 const BTNODE_LEAF: u16 = 0x0002;
 const BTNODE_FIXED_KV_SIZE: u16 = 0x0004;
+const BTNODE_HASHED: u16 = 0x0008;
 
 // A corrupt tree must not hang or overflow the stack: traversal visits each physical block once and
 // stops at these bounds. Both are far above anything a restore ramdisk's trees reach.
-const NODE_BUDGET: u32 = 1_000_000;
-const MAX_DEPTH: usize = 64;
+pub(crate) const NODE_BUDGET: u32 = 1_000_000;
+pub(crate) const MAX_DEPTH: usize = 64;
 
 /// Reads a physical block by its address.
 pub(crate) type ReadBlock<'a> = dyn FnMut(u64) -> Result<Vec<u8>> + 'a;
-/// Turns an internal entry's value bytes into the physical address of the child node.
-pub(crate) type ChildPaddr<'a> = dyn FnMut(&[u8]) -> Result<u64> + 'a;
+/// Turns an internal entry's value bytes into the physical address of the child node. The flag says
+/// the node is hashed (sealed), whose child ids count from the root's id instead of being absolute.
+pub(crate) type ChildPaddr<'a> = dyn FnMut(&[u8], bool) -> Result<u64> + 'a;
 /// Receives one leaf record's key and value.
 pub(crate) type OnLeaf<'a> = dyn FnMut(&[u8], &[u8]) -> Result<()> + 'a;
 
@@ -43,6 +46,10 @@ impl NodeHeader {
 
     fn is_leaf(&self) -> bool {
         self.flags & BTNODE_LEAF != 0
+    }
+
+    fn is_hashed(&self) -> bool {
+        self.flags & BTNODE_HASHED != 0
     }
 
     fn is_root(&self) -> bool {
@@ -107,19 +114,65 @@ fn entry<'b>(
         let value = sub(block, value_start, fixed_val_len)?;
         Ok(Entry { key, value })
     } else {
-        let base = areas.toc_base + i * 8;
-        let key_off = u16_at(block, base)? as usize;
-        let key_len = u16_at(block, base + 2)? as usize;
-        let val_off = u16_at(block, base + 4)? as usize;
-        let val_len = u16_at(block, base + 6)? as usize;
-        let key = sub(block, areas.key_base + key_off, key_len)?;
-        let value_start = areas
-            .val_end
-            .checked_sub(val_off)
-            .ok_or(ApfsError::Btree("a value offset points before the node"))?;
-        let value = sub(block, value_start, val_len)?;
-        Ok(Entry { key, value })
+        let (key, value) = variable_ranges(block, areas, i)?;
+        Ok(Entry {
+            key: sub(block, key.start, key.len())?,
+            value: sub(block, value.start, value.len())?,
+        })
     }
+}
+
+// The byte ranges of entry `i` of a variable-layout node, from its table of contents.
+fn variable_ranges(block: &[u8], areas: &Areas, i: usize) -> Result<(Range<usize>, Range<usize>)> {
+    let base = areas.toc_base + i * 8;
+    let key_off = u16_at(block, base)? as usize;
+    let key_len = u16_at(block, base + 2)? as usize;
+    let val_off = u16_at(block, base + 4)? as usize;
+    let val_len = u16_at(block, base + 6)? as usize;
+    let key_start = areas.key_base + key_off;
+    let value_start = areas
+        .val_end
+        .checked_sub(val_off)
+        .ok_or(ApfsError::Btree("a value offset points before the node"))?;
+    Ok((
+        key_start..key_start + key_len,
+        value_start..value_start + val_len,
+    ))
+}
+
+/// Where one entry's key and value sit within its node block.
+pub(crate) struct EntryRanges {
+    pub key: Range<usize>,
+    pub value: Range<usize>,
+}
+
+/// One variable-layout node, as byte ranges into its block.
+pub(crate) struct VariableNode {
+    pub leaf: bool,
+    pub root: bool,
+    pub entries: Vec<EntryRanges>,
+}
+
+/// Locate every entry of a variable-layout node, every range checked to lie inside the block. A
+/// fixed-layout node is refused.
+pub(crate) fn variable_node(block: &[u8]) -> Result<VariableNode> {
+    let header = NodeHeader::parse(block)?;
+    if header.fixed() {
+        return Err(ApfsError::Btree("a variable-layout node was expected"));
+    }
+    let areas = Areas::of(block, &header)?;
+    let mut entries = Vec::new();
+    for index in 0..header.nkeys as usize {
+        let (key, value) = variable_ranges(block, &areas, index)?;
+        sub(block, key.start, key.len())?;
+        sub(block, value.start, value.len())?;
+        entries.push(EntryRanges { key, value });
+    }
+    Ok(VariableNode {
+        leaf: header.is_leaf(),
+        root: header.is_root(),
+        entries,
+    })
 }
 
 /// Walk a B-tree and hand every leaf record to `on_leaf`.
@@ -160,7 +213,7 @@ pub(crate) fn walk(
             if leaf {
                 on_leaf(entry.key, entry.value)?;
             } else {
-                let child = child_paddr(entry.value)?;
+                let child = child_paddr(entry.value, header.is_hashed())?;
                 stack.push((child, depth + 1));
             }
         }
@@ -212,7 +265,7 @@ mod tests {
         let block = fixed_leaf(&entries, 16);
         let mut read = |_p: u64| Ok(block.clone());
         let mut got: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
-        walk(&mut read, 0, 16, &mut |_v| Ok(0), &mut |k, v| {
+        walk(&mut read, 0, 16, &mut |_v, _h| Ok(0), &mut |k, v| {
             got.push((k.to_vec(), v.to_vec()));
             Ok(())
         })
@@ -244,7 +297,7 @@ mod tests {
             &mut read,
             0,
             16,
-            &mut |v| Ok(u64::from_le_bytes(v.try_into().unwrap())),
+            &mut |v, _h| Ok(u64::from_le_bytes(v.try_into().unwrap())),
             &mut |_k, _v| Ok(()),
         );
         assert!(result.is_ok(), "a self-cycle must terminate cleanly");
@@ -254,7 +307,7 @@ mod tests {
     fn a_short_node_errors_without_panicking() {
         let block = vec![0u8; 16]; // far too small for a node header
         let mut read = |_p: u64| Ok(block.clone());
-        let result = walk(&mut read, 0, 16, &mut |_v| Ok(0), &mut |_k, _v| Ok(()));
+        let result = walk(&mut read, 0, 16, &mut |_v, _h| Ok(0), &mut |_k, _v| Ok(()));
         assert!(result.is_err());
     }
 }

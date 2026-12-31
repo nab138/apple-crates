@@ -7,6 +7,7 @@ edition = "2024"
 
 [dependencies]
 adi.workspace = true
+aes.workspace = true
 grandslam.workspace = true
 quick-protobuf.workspace = true
 reqwest.workspace = true
@@ -16,4 +17,6 @@ thiserror.workspace = true
 uuid = { version = "1.19", features = ["v4"] }
 flate2 = "1"
 hex = "0.4.3"
+md-5 = "0.11"
+sha1 = "0.11"
 sha2.workspace = true

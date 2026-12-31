@@ -1,8 +1,8 @@
 use crate::error::{CodeSignError, Result};
 use crate::file_bytes::read_file_bytes;
 use crate::signature::{
-    CSMAGIC_EMBEDDED_ENTITLEMENTS, CSSLOT_ENTITLEMENTS, CmsSigner, EMPTY_REQUIREMENTS_BLOB,
-    parse_superblob,
+    CSMAGIC_CODEDIRECTORY, CSMAGIC_EMBEDDED_ENTITLEMENTS, CSSLOT_CODEDIRECTORY,
+    CSSLOT_ENTITLEMENTS, CmsSigner, EMPTY_REQUIREMENTS_BLOB, parse_superblob,
 };
 use crate::signer::{SigningInputs, sign_file, sign_parsed};
 use byteorder::{BigEndian, ByteOrder};
@@ -91,21 +91,35 @@ pub fn parse_macho_entitlements(path: &Path, data: &[u8]) -> Result<Option<Dicti
         .map_err(CodeSignError::from)
 }
 
+/// The slices of a Mach-O, the arm64 one first: iOS runs it, so its signature is the one that matters.
+fn slices_arm64_first<'d>(path: &Path, data: &'d [u8]) -> Result<Vec<&'d [u8]>> {
+    Ok(
+        match macho::parse_fat(data).map_err(CodeSignError::from_macho(path))? {
+            Some(mut fat) => {
+                fat.arches.sort_by_key(|arch| !arch.is_arm64());
+                fat.arches.iter().map(|arch| &data[arch.range()]).collect()
+            }
+            None => vec![data],
+        },
+    )
+}
+
 /// The XML entitlements blob of a Mach-O's code signature, unparsed, picked as
 /// `read_macho_entitlements` does. For callers that check untrusted XML before parsing it.
 pub fn find_macho_entitlements_xml<'d>(path: &Path, data: &'d [u8]) -> Result<Option<&'d [u8]>> {
-    let slices = match macho::parse_fat(data).map_err(CodeSignError::from_macho(path))? {
-        Some(mut fat) => {
-            // iOS runs the arm64 slice, so its entitlements are the ones that matter.
-            fat.arches.sort_by_key(|arch| !arch.is_arm64());
-            fat.arches.iter().map(|arch| &data[arch.range()]).collect()
-        }
-        None => vec![data],
-    };
-
-    slices
+    slices_arm64_first(path, data)?
         .into_iter()
         .map(|slice| find_thin_entitlements_xml(path, slice))
+        .find_map(Result::transpose)
+        .transpose()
+}
+
+/// The identifier in a Mach-O's CodeDirectory, from its arm64 slice, else the first signed one.
+/// `path` only names the Mach-O in errors.
+pub fn parse_macho_identifier(path: &Path, data: &[u8]) -> Result<Option<String>> {
+    slices_arm64_first(path, data)?
+        .into_iter()
+        .map(|slice| find_thin_identifier(path, slice))
         .find_map(Result::transpose)
         .transpose()
 }
@@ -127,6 +141,39 @@ fn find_thin_entitlements_xml<'d>(path: &Path, data: &'d [u8]) -> Result<Option<
                 Ok(xml)
             }
             _ => Err(malformed()),
+        })
+        .transpose()
+}
+
+/// CodeDirectory.identOffset, after magic, length, version, flags and hashOffset.
+const IDENT_OFFSET_FIELD: usize = 20;
+
+fn find_thin_identifier(path: &Path, data: &[u8]) -> Result<Option<String>> {
+    let malformed = || CodeSignError::macho(path, "the code signature is malformed");
+    Header::parse(data)
+        .and_then(|header| header.code_signature(data))
+        .map_err(CodeSignError::from_macho(path))?
+        .map(|superblob| {
+            let blobs = parse_superblob(superblob).ok_or_else(malformed)?;
+            let (_, directory) = blobs
+                .into_iter()
+                .find(|(slot, _)| *slot == CSSLOT_CODEDIRECTORY)
+                .ok_or_else(malformed)?;
+            let magic = directory.get(..4).map(BigEndian::read_u32);
+            let offset = directory.get(IDENT_OFFSET_FIELD..IDENT_OFFSET_FIELD + 4);
+            match (magic, offset) {
+                (Some(CSMAGIC_CODEDIRECTORY), Some(offset)) => {
+                    let name = directory
+                        .get(BigEndian::read_u32(offset) as usize..)
+                        .ok_or_else(malformed)?;
+                    let end = name
+                        .iter()
+                        .position(|byte| *byte == 0)
+                        .ok_or_else(malformed)?;
+                    String::from_utf8(name[..end].to_vec()).map_err(|_| malformed())
+                }
+                _ => Err(malformed()),
+            }
         })
         .transpose()
 }
@@ -446,6 +493,22 @@ pub(crate) mod tests {
         let error =
             sign_macho_data(Path::new("Aligned"), &macho, &config(&entitlements)).unwrap_err();
         assert!(matches!(error, CodeSignError::MachO { .. }));
+    }
+
+    #[test]
+    fn reads_the_identifier_back_from_thin_and_fat_signatures() {
+        let path = Path::new("Identified");
+        let signed = sign_macho_data(path, &test_macho(), &config(&Dictionary::new())).unwrap();
+        assert_eq!(
+            parse_macho_identifier(path, &signed).unwrap().as_deref(),
+            Some("com.example.test")
+        );
+        let mixed = fat(&[(CPU_TYPE_ARMV7, &test_macho()), (CPU_TYPE_ARM64, &signed)]);
+        assert_eq!(
+            parse_macho_identifier(path, &mixed).unwrap().as_deref(),
+            Some("com.example.test")
+        );
+        assert_eq!(parse_macho_identifier(path, &test_macho()).unwrap(), None);
     }
 
     #[test]

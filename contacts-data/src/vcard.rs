@@ -300,7 +300,7 @@ mod tests {
         card.add_field("NOTE", "");
         let index = card.fields().last().unwrap().index;
         let note = format!("{},;\\\nEMAIL:injected", "é".repeat(100));
-        card.set_field(index, &[note.clone()]);
+        card.set_field(index, std::slice::from_ref(&note));
         let text = card.serialize();
         assert!(text.lines().all(|l| l.len() <= 75));
         let decoded = VCard::parse(&text).unwrap();

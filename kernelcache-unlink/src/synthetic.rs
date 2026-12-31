@@ -46,13 +46,14 @@ fn section(segment_name: &str, name: &str, offset: u64, size: u64, flags: u32) -
     }
 }
 
-fn thread(pc: u64) -> Vec<u8> {
+fn thread(pc: u64, x16: u64) -> Vec<u8> {
     let mut command = Vec::new();
     command.extend_from_slice(&5u32.to_le_bytes());
     command.extend_from_slice(&288u32.to_le_bytes());
     command.extend_from_slice(&6u32.to_le_bytes());
     command.extend_from_slice(&68u32.to_le_bytes());
     let mut registers = vec![0u8; 272];
+    registers[16 * 8..16 * 8 + 8].copy_from_slice(&x16.to_le_bytes());
     registers[256..264].copy_from_slice(&pc.to_le_bytes());
     command.extend_from_slice(&registers);
     command
@@ -106,13 +107,16 @@ fn image(
 /// The unwrapped collection. The first kext's `__text` calls the second kext's function, and
 /// its `__data` points to that function and to its own code.
 pub(crate) fn collection() -> Vec<u8> {
+    collection_with_kernel_thread(None, BASE + 0x4400, 0)
+}
+
+fn collection_with_kernel_thread(text_exec: Option<u64>, pc: u64, x16: u64) -> Vec<u8> {
     let mut file = vec![0u8; (LINKEDIT + 0x10000) as usize];
-    let kernel = image(
-        MH_EXECUTE,
-        vec![segment("__TEXT", 0x4000, PAGE, Vec::new())],
-        LINKEDIT,
-        vec![thread(BASE + 0x4400)],
-    );
+    let mut kernel_segments = vec![segment("__TEXT", 0x4000, PAGE, Vec::new())];
+    if let Some(offset) = text_exec {
+        kernel_segments.push(segment("__TEXT_EXEC", offset, PAGE, Vec::new()));
+    }
+    let kernel = image(MH_EXECUTE, kernel_segments, LINKEDIT, vec![thread(pc, x16)]);
     put(&mut file, 0x4000, &kernel);
     let text = section("__TEXT", "__text", KEXT_TEXT + 0x400, 8, 0x8000_0400);
     let data = section("__DATA", "__data", KEXT_TEXT + 0x4100, 16, 0);
@@ -218,7 +222,7 @@ pub(crate) fn collection() -> Vec<u8> {
             .to_bytes()
             .unwrap(),
     );
-    builder.add_command(thread(BASE + 0x4400));
+    builder.add_command(thread(pc, x16));
     builder.add_command(
         LinkeditData {
             command: LC_DYLD_CHAINED_FIXUPS,
@@ -393,6 +397,35 @@ fn the_kernel_keeps_the_collections_thread() {
     assert!(image.info_plist.is_none());
     let slice = MachO::parse(&image.macho).unwrap();
     assert_eq!(slice.slices()[0].header().file_type(), MH_EXECUTE);
+}
+
+#[test]
+fn an_ios_27_collection_clears_x16_when_it_names_text_exec() {
+    let text_exec_offset = 0x18000;
+    let text_exec = BASE + text_exec_offset;
+    let pc = text_exec + 0x400;
+
+    let extract_thread = |x16: u64| {
+        let bytes = collection_with_kernel_thread(Some(text_exec_offset), pc, x16);
+        let parsed = KernelCollection::parse(&bytes).unwrap();
+        let image = parsed
+            .analyse(&KnownSymbols::new())
+            .unwrap()
+            .extract("com.apple.kernel")
+            .unwrap();
+        let macho = MachO::parse(&image.macho).unwrap();
+        let thread = macho.slices()[0]
+            .load_commands()
+            .into_iter()
+            .find(|cmd| cmd.command == macho::LC_UNIXTHREAD)
+            .unwrap();
+        let x16_out = crate::bytes::get_u64(thread.data, 16 + 16 * 8);
+        let pc_out = crate::bytes::get_u64(thread.data, 16 + 32 * 8);
+        (x16_out, pc_out)
+    };
+
+    assert_eq!(extract_thread(text_exec), (0, pc));
+    assert_eq!(extract_thread(0x1234), (0x1234, pc));
 }
 
 #[test]

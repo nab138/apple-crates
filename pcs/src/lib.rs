@@ -17,7 +17,15 @@ use der::{Decode, ErrorKind, Length, Reader, Sequence, Tag, TagNumber, Tagged, V
 use p256::elliptic_curve::sec1::ToEncodedPoint;
 use p256::{PublicKey, SecretKey};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::sync::OnceLock;
 use thiserror::Error;
+
+mod create;
+pub use create::{
+    NewRecordProtection, create_record_protection, encrypt_field, protection_tag, random_key,
+    wrap_key, wrap_object_key,
+};
 
 /// AES-128-GCM with a 12-byte nonce and a 12-byte (96-bit) tag — the parameters
 /// `PCSFPCopyDecryptedData` uses for field/metadata values.
@@ -222,6 +230,116 @@ impl PCSShareProtection {
     }
 }
 
+/// `PCSCopyUnwrappedKey`: unwrap `wrapped` (a key wrapped with AES key wrap, RFC 3394, so
+/// 8 bytes longer than the key) under the 16-byte `wrapping_key`. MMCS wraps a chunk's key
+/// this way, and an asset's key is wrapped the same way by its record's key.
+pub fn unwrap_key(wrapping_key: &[u8], wrapped: &[u8]) -> Result<Vec<u8>, PcsError> {
+    let wrapping_key = <&[u8; 16]>::try_from(wrapping_key).map_err(|_| PcsError::BadKey)?;
+    KekAes128::new(wrapping_key.into())
+        .unwrap_vec(wrapped)
+        .map_err(|_| PcsError::Unwrap)
+}
+
+/// KDF label of the key-wrapping key a PCS object derives from its master key
+/// (`PCSFPCopyUnwrappedKey`, PCS.dll `0x1003f170`).
+const PCS_WRAP_LABEL: &[u8] = b"wrapping key wrap me";
+
+/// `PCSFPCopyUnwrappedKey`: unwrap `wrapped` with the PCS object whose master key is
+/// `master_key`. The object wraps keys under a key-wrapping key derived from its master key,
+/// not under the master key itself. CloudKit wraps an asset's key this way with its record's
+/// key; the asset key then wraps the keys of the asset's MMCS chunks ([`unwrap_key`]).
+pub fn unwrap_object_key(master_key: &[u8], wrapped: &[u8]) -> Result<Vec<u8>, PcsError> {
+    unwrap_key(
+        &sp800108_ctr_hmac(master_key, PCS_WRAP_LABEL, &[], 16),
+        wrapped,
+    )
+}
+
+/// A zone's protection once unwrapped with a service key: the zone's master key and the
+/// identities its records' shares are wrapped to. The zone's encrypted `meta` holds
+/// those identities' private keys; a record's own `protectionInfo` wraps its key to one
+/// of them, so [`OpenProtection::unwrap_record`] reaches the record's key without
+/// the service key again.
+pub struct OpenProtection {
+    master_key: Vec<u8>,
+    meta: Vec<u8>,
+    /// Where in `meta` a private key starts, by the compact public key it answers to. Built
+    /// on the first record: one point multiplication per offset of `meta`, then every record
+    /// is a lookup.
+    identities: OnceLock<HashMap<Vec<u8>, usize>>,
+}
+
+impl PCSShareProtection {
+    /// Unwrap this protection with `service_key` ([`Self::unwrap_zone_key`]) and open its
+    /// `meta`, which is encrypted under the unwrapped key like any PCS value.
+    pub fn open(&self, service_key: &SecretKey) -> Result<OpenProtection, PcsError> {
+        let master_key = self.unwrap_zone_key(service_key)?;
+        let meta = decrypt_field(&master_key, self.0.meta.as_bytes(), &[])?;
+        Ok(OpenProtection {
+            master_key,
+            meta,
+            identities: OnceLock::new(),
+        })
+    }
+}
+
+impl OpenProtection {
+    /// The zone's master key, which decrypts the zone's own values.
+    pub fn master_key(&self) -> &[u8] {
+        &self.master_key
+    }
+
+    /// The identity key `record` is wrapped to: the one a new record in the same zone is
+    /// wrapped to as well ([`create_record_protection`]), so whoever can read `record` can read it.
+    pub fn identity_for(&self, record: &PCSShareProtection) -> Result<SecretKey, PcsError> {
+        let identities = self.identities.get_or_init(|| index_scalars(&self.meta));
+        for share in record.share_keys() {
+            if let Some(&start) = identities.get(share.decryption_key.pub_key.as_bytes()) {
+                return SecretKey::from_slice(&self.meta[start..start + 32])
+                    .map_err(|_| PcsError::BadKey);
+            }
+        }
+        Err(PcsError::NoServiceKey)
+    }
+
+    /// The key `record`'s `protectionInfo` protects, unwrapped with whichever of this
+    /// zone's identities one of its shares is wrapped to. It decrypts the record's fields
+    /// ([`decrypt_field`]). The identity is found by its public key, as for a service key
+    /// ([`find_pcs_service_key`]); fails with [`PcsError::NoServiceKey`] when the zone holds
+    /// none of the record's recipients.
+    pub fn unwrap_record(&self, record: &PCSShareProtection) -> Result<Vec<u8>, PcsError> {
+        let identities = self.identities.get_or_init(|| index_scalars(&self.meta));
+        for share in record.share_keys() {
+            let recipient = share.decryption_key.pub_key.as_bytes();
+            let Some(&start) = identities.get(recipient) else {
+                continue;
+            };
+            let identity = SecretKey::from_slice(&self.meta[start..start + 32])
+                .expect("the offset was indexed as a valid scalar");
+            return record.unwrap_zone_key(&identity);
+        }
+        Err(PcsError::NoServiceKey)
+    }
+}
+
+/// The offset of every 32-byte window of `data` that is a valid P-256 scalar, by the compact
+/// public key (X only) it gives. Only a genuine key reproduces a recipient's public point, so
+/// a lookup by recipient is exact, whatever container the key sits in.
+fn index_scalars(data: &[u8]) -> HashMap<Vec<u8>, usize> {
+    let mut index = HashMap::new();
+    if data.len() < 32 {
+        return index;
+    }
+    for start in 0..=data.len() - 32 {
+        if let Ok(secret) = SecretKey::from_slice(&data[start..start + 32])
+            && let Some(x) = secret.public_key().to_encoded_point(false).x()
+        {
+            index.entry(x.to_vec()).or_insert(start);
+        }
+    }
+    index
+}
+
 /// Find the PCS service **private** key among decrypted keychain-item values.
 ///
 /// A PCS service key is a P-256 key, stored in a synced keychain item whose value
@@ -244,16 +362,34 @@ pub fn find_pcs_service_key(
     if recipient_x.len() != 32 {
         return Err(PcsError::BadKey);
     }
+    let matches = |slice: &[u8]| {
+        SecretKey::from_slice(slice).ok().filter(|secret| {
+            secret
+                .public_key()
+                .to_encoded_point(false)
+                .x()
+                .map(|x| x.as_slice())
+                == Some(recipient_x)
+        })
+    };
+    // A scalar is almost always an OCTET STRING or a protobuf `bytes` of length 32, so try
+    // the windows that follow such a header first: each test is a point multiplication, and
+    // scanning every window of a large value is slow.
+    for value in candidates {
+        for start in 2..value.len().saturating_sub(31) {
+            if matches!(value[start - 2..start], [0x04 | 0x0a, 0x20])
+                && let Some(secret) = matches(&value[start..start + 32])
+            {
+                return Ok(secret);
+            }
+        }
+    }
     for value in candidates {
         if value.len() < 32 {
             continue;
         }
         for start in 0..=value.len() - 32 {
-            let Ok(secret) = SecretKey::from_slice(&value[start..start + 32]) else {
-                continue;
-            };
-            let public = secret.public_key().to_encoded_point(false);
-            if public.x().map(|x| x.as_slice()) == Some(recipient_x) {
+            if let Some(secret) = matches(&value[start..start + 32]) {
                 return Ok(secret);
             }
         }
@@ -453,7 +589,7 @@ fn rfc6637_kdf(fingerprint: &[u8], secret: &[u8]) -> [u8; 32] {
 
 /// The PCS key id of a protection key: HMAC-SHA256 under a labelled derivation of
 /// the key, over a fixed input.
-fn pcs_key_id(key: &[u8]) -> [u8; 32] {
+pub fn pcs_key_id(key: &[u8]) -> [u8; 32] {
     let label_key = sp800108_ctr_hmac(key, PCS_KEY_ID_LABEL, &[], key.len());
     hmac_sha256(&label_key, &[PCS_KEY_ID_INPUT])
 }
@@ -804,5 +940,28 @@ mod tests {
             let service = PCSPublicKey::from_der(pubid).expect("decode service pubid");
             assert_eq!(service.signed_by(), Some(&master_id[..]));
         }
+    }
+}
+
+#[cfg(test)]
+mod index_tests {
+    use super::*;
+
+    #[test]
+    fn an_embedded_scalar_is_found_by_its_compact_public_key() {
+        let secret = SecretKey::from_slice(&[0x42; 32]).unwrap();
+        let x = secret
+            .public_key()
+            .to_encoded_point(false)
+            .x()
+            .unwrap()
+            .to_vec();
+        let mut data = vec![0xff; 5]; // 0xff.. is not a valid scalar: the offsets before the key are skipped
+        data.extend([0x04, 0x20]);
+        data.extend_from_slice(&[0x42; 32]);
+        data.extend([0xff; 9]);
+        let index = index_scalars(&data);
+        assert_eq!(index.get(&x), Some(&7));
+        assert!(index_scalars(&[1, 2, 3]).is_empty());
     }
 }

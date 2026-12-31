@@ -18,8 +18,8 @@
 //!   over those 56 bytes. 56 bytes = 448 bits = P-384's order length (384) plus
 //!   64 extra bits, which is exactly FIPS 186-4 B.4.1 "key pair generation using
 //!   extra random bits": `d = (c mod (n-1)) + 1`, then the public key is `d·G`.
-//! The encryption key is derived first, the signing key second (same IKM and
-//! salt, different info) — the order `RecoverKeySet` uses.
+//!   The encryption key is derived first, the signing key second (same IKM and
+//!   salt, different info) — the order `RecoverKeySet` uses.
 //!
 //! This derivation is checkable against live data: the derived signing public
 //! point must equal the circle's `recoverySigningPublicKey`.

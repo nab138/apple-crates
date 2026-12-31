@@ -1,0 +1,16 @@
+[package]
+name = "dyld-cache"
+license = "MPL-2.0"
+version.workspace = true
+description = "Read and patch a chunked dyld shared cache through ranged reads, and keep its code signatures valid"
+edition = "2024"
+repository.workspace = true
+
+[dependencies]
+byteorder = "1.5"
+macho.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true

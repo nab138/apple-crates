@@ -4,7 +4,8 @@ use crate::{Error, keys};
 use plist::{Dictionary, Value};
 use std::time::{Duration, SystemTime};
 use xcode::v1::{
-    CertificateCreateAttributes, CertificateType, CreateCertificateRequest, DeveloperAPIRequest,
+    CertificateCreateAttributes, CertificateType, CreateCertificateRequest,
+    DeleteCertificateRequest, DeveloperAPIRequest,
 };
 use xcode::{
     AddAppIdAction, AddApplicationGroupAction, AddDeviceAction, AppIdFeature,
@@ -404,16 +405,33 @@ pub async fn revoke_certificate(
     team_id: &str,
     certificate: &Certificate,
 ) -> Result<(), Error> {
-    perform(
+    let revoked = delete_api(
         xcode,
+        team_id,
         "revoke the certificate",
-        IOSRequest::new(RevokeDevelopmentCertAction {
-            team_id: team_id.into(),
-            serial_number: certificate.serial_number.clone(),
-        }),
+        &DeleteCertificateRequest {
+            certificate_id: certificate.id.clone(),
+        },
     )
-    .await?;
-    Ok(())
+    .await;
+    match revoked {
+        Ok(()) => Ok(()),
+        // Free teams may not be allowed on the developer API; the older endpoint serves them.
+        Err(Error::DeveloperPortal {
+            source: XcodeError::DeveloperAPI { status, .. },
+            ..
+        }) if status == reqwest::StatusCode::FORBIDDEN => perform(
+            xcode,
+            "revoke the certificate",
+            IOSRequest::new(RevokeDevelopmentCertAction {
+                team_id: team_id.into(),
+                serial_number: certificate.serial_number.clone(),
+            }),
+        )
+        .await
+        .map(drop),
+        Err(error) => Err(error),
+    }
 }
 
 pub async fn devices(

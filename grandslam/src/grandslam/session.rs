@@ -1,12 +1,12 @@
-use apple_certificates::APPLE_ROOT_CA;
 use crate::bundle_information::BundleInformation;
 use crate::device::Device;
 use crate::http_session::{BasicHTTPSession, HTTPSession, HTTPSessionCreationError};
 use crate::url_bag::{IDMSEnvironment, URLBagV1, URLBagV2};
+use apple_certificates::APPLE_ROOT_CA;
 use reqwest::{Certificate, Client, ClientBuilder, Method};
 
-/// A client builder that trusts the Apple root CA GrandSlam's servers chain to. Extend it
-/// (proxy, timeouts…) before handing it to `BasicHTTPSession::new`.
+/// A client builder that trusts the Apple root CA GrandSlam's servers chain to.
+/// Pass it, or a closure that extends its settings, to `BasicHTTPSession::new`.
 pub fn client_builder() -> ClientBuilder {
     Client::builder().add_root_certificate(
         Certificate::from_der(APPLE_ROOT_CA).expect("the bundled certificate is not valid??"),
@@ -72,7 +72,7 @@ pub async fn http_session_with_bag_url_v1(
     bag_url: &str,
 ) -> Result<HTTPSession, HTTPSessionCreationError> {
     let basic_http_session =
-        BasicHTTPSession::new(client_builder(), device, application_information)?;
+        BasicHTTPSession::new(client_builder, device, application_information)?;
     let url_bag_response = fetch_url_bag(&basic_http_session, bag_url).await?;
     let url_bag = URLBagV1::from_response(&url_bag_response)?;
 
@@ -85,7 +85,7 @@ pub async fn http_session_with_bag_url_v2(
     bag_url: &str,
 ) -> Result<HTTPSession, HTTPSessionCreationError> {
     let basic_http_session =
-        BasicHTTPSession::new(client_builder(), device, application_information)?;
+        BasicHTTPSession::new(client_builder, device, application_information)?;
     let url_bag_response = fetch_url_bag(&basic_http_session, bag_url).await?;
     let url_bag = URLBagV2::from_response(&url_bag_response)?;
 

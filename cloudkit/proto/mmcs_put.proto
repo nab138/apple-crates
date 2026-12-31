@@ -1,0 +1,106 @@
+syntax = "proto2";
+
+// The MMCS messages of an upload: the authorization CloudKit asks for, the targets MMCS answers
+// with, and the confirmation of each put. Field numbers are Apple's.
+package mmcs_put;
+
+message AuthorizePut {
+    message PutData {
+        message Chunk {
+            required bytes sig = 1;
+            optional bytes encryption_key = 2;
+            required uint32 size = 3;
+        }
+        message FordDesc {
+            required uint32 len = 1;
+        }
+        message Footer {
+            required uint32 chunk_count = 1;
+            optional string f102 = 102;
+            optional uint32 f103 = 103;
+            optional string f104 = 104;
+            required string profile_type = 101;
+        }
+        required bytes sig = 1;
+        optional string token = 2;
+        repeated Chunk chunks = 3;
+        optional bytes ford_sig = 4;
+        optional FordDesc ford_desc = 6;
+        required Footer footer = 8;
+    }
+    repeated PutData data = 1;
+    required uint32 f3 = 3;
+}
+
+message HTTPRequest {
+    message Header {
+        required string name = 1;
+        required string value = 2;
+    }
+    required string domain = 1;
+    required uint32 port = 2;
+    required string method = 3;
+    required string path = 4;
+    required string protocol = 5;
+    required string protocol_ver = 6;
+    required string scheme = 7;
+    repeated Header headers = 8;
+    optional string datacenter = 9;
+    optional uint64 f11 = 11;
+    optional uint32 f13 = 13;
+}
+
+message AuthorizePutResponse {
+    message UploadTarget {
+        message ChunkIdentifier {
+            optional bytes chunk_id = 1;
+            optional uint32 ford_index = 2;
+        }
+        required string cl_auth_p1 = 1;
+        required HTTPRequest request = 2;
+        required string cl_auth_p2 = 4;
+        repeated ChunkIdentifier chunks = 5;
+    }
+    message State {
+        required bytes signature = 1;
+        optional uint32 f2 = 2;
+        optional string receipt = 3;
+        optional bytes ford_id = 4;
+    }
+    repeated UploadTarget targets = 1;
+    optional uint32 f3 = 3;
+    repeated State current_states = 4;
+    optional bytes confirm_data = 6;
+}
+
+message ConfirmResponse {
+    message Request {
+        message Metric {
+            required string n = 1;
+            required string v = 2;
+        }
+        required string url = 1;
+        required uint32 status = 2;
+        repeated Metric edge_info = 4;
+        optional bytes upload_md5 = 7;
+        repeated Metric metrics = 8;
+        repeated Metric metrics2 = 9;
+        required string token = 10;
+        optional uint32 f13 = 13;
+    }
+    repeated Request inner = 1;
+    optional bytes confirm_data = 2;
+}
+
+message PutCompleteResponse {
+    message FinishedObject {
+        required bytes signature = 1;
+        required string receipt = 3;
+    }
+    repeated FinishedObject finished = 3;
+}
+
+message PutFooter {
+    required bytes md5_sum = 1;
+    optional bytes confirm_data = 2;
+}

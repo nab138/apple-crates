@@ -24,6 +24,11 @@ fn bytes<M: MessageWrite>(message: &M) -> Vec<u8> {
     out
 }
 
+fn decode(bytes: &[u8]) -> proto::RequestOperation {
+    use quick_protobuf::{BytesReader, MessageRead};
+    proto::RequestOperation::from_reader(&mut BytesReader::from_bytes(bytes), bytes).unwrap()
+}
+
 fn zone() -> RecordZoneIdentifier {
     RecordZoneIdentifier::cloud_docs("_user")
 }
@@ -135,4 +140,30 @@ fn envelopes_keep_their_wire_bytes() {
         )),
         fixture("OP_FI")
     );
+}
+
+#[test]
+fn a_save_and_a_delete_ride_in_the_fields_cloudkit_numbers_210_and_214() {
+    let save = proto::RecordSaveRequest {
+        record: Some(proto::Record {
+            record_identifier: Some(root()),
+            ..Default::default()
+        }),
+        save_semantics: Some(2),
+        ..Default::default()
+    };
+    let encoded = encode_request_operation(&header(false), "U", RequestBody::RecordSave(save));
+    let decoded = decode(&encoded);
+    assert_eq!(decoded.operation.unwrap().type_pb, Some(210));
+    let save = decoded.record_save_request.unwrap();
+    assert_eq!(save.save_semantics, Some(2));
+    assert_eq!(save.record.unwrap().record_identifier, Some(root()));
+
+    let delete = proto::RecordDeleteRequest {
+        record: Some(root()),
+    };
+    let encoded = encode_request_operation(&header(false), "U", RequestBody::RecordDelete(delete));
+    let decoded = decode(&encoded);
+    assert_eq!(decoded.operation.unwrap().type_pb, Some(214));
+    assert_eq!(decoded.record_delete_request.unwrap().record, Some(root()));
 }

@@ -48,6 +48,8 @@ pub struct BuildOptions {
     pub cpu_subtype: Option<i32>,
     /// The platform of `LC_BUILD_VERSION`; kmutil leaves it unknown (0).
     pub platform: u32,
+    /// Write the kernel's `__TEXT_EXEC` address in `LC_UNIXTHREAD` `x16`, as macOS 27's builder does.
+    pub set_thread_x16: bool,
 }
 
 impl BuildOptions {
@@ -60,6 +62,7 @@ impl BuildOptions {
             extra_prelink_info: Dictionary::new(),
             cpu_subtype: None,
             platform: 0,
+            set_thread_x16: false,
         }
     }
 }

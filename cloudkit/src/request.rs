@@ -126,9 +126,12 @@ pub fn list_folder_request(
 #[derive(Debug, Clone)]
 pub enum RequestBody {
     ZoneRetrieve(proto::ZoneRetrieveRequest),
+    RecordSave(proto::RecordSaveRequest),
+    RecordDelete(proto::RecordDeleteRequest),
     RecordRetrieve(proto::RecordRetrieveRequest),
     RecordRetrieveChanges(proto::RecordRetrieveChangesRequest),
     ListFolder(proto::QueryRetrieveRequest),
+    AssetUploadToken(proto::AssetUploadTokenRetrieveRequest),
     TokenRegistration(proto::TokenRegistrationBody),
     FunctionInvoke(proto::CodeFunctionInvokeRequest),
 }
@@ -147,9 +150,12 @@ impl RequestBody {
     pub fn field(&self) -> u32 {
         match self {
             RequestBody::ZoneRetrieve(_) => 201,
+            RequestBody::RecordSave(_) => 210,
+            RequestBody::RecordDelete(_) => 214,
             RequestBody::RecordRetrieve(_) => 211,
             RequestBody::RecordRetrieveChanges(_) => 213,
             RequestBody::ListFolder(_) => 220,
+            RequestBody::AssetUploadToken(_) => 230,
             RequestBody::TokenRegistration(_) => 800,
             RequestBody::FunctionInvoke(_) => 1101,
         }
@@ -227,22 +233,38 @@ pub fn encode_request_operation(
     operation_uuid: &str,
     body: RequestBody,
 ) -> Vec<u8> {
+    encode_request_operation_in(Some(header), operation_uuid, body, true)
+}
+
+/// One operation of several in a request: only the first carries the header, and only the last
+/// says it is the last.
+pub fn encode_request_operation_in(
+    header: Option<&RequestHeader>,
+    operation_uuid: &str,
+    body: RequestBody,
+    last: bool,
+) -> Vec<u8> {
     let mut request = proto::RequestOperation {
-        header: Some(header.message()),
+        header: header.map(RequestHeader::message),
         operation: Some(proto::Operation {
             operation_uuid: Some(operation_uuid.to_string()),
             type_pb: Some(body.field() as i32),
-            last: Some(true),
+            last: Some(last),
         }),
         ..Default::default()
     };
     match body {
         RequestBody::ZoneRetrieve(body) => request.zone_retrieve_request = Some(body),
+        RequestBody::RecordSave(body) => request.record_save_request = Some(body),
+        RequestBody::RecordDelete(body) => request.record_delete_request = Some(body),
         RequestBody::RecordRetrieve(body) => request.record_retrieve_request = Some(body),
         RequestBody::RecordRetrieveChanges(body) => {
             request.record_retrieve_changes_request = Some(body)
         }
         RequestBody::ListFolder(body) => request.query_retrieve_request = Some(body),
+        RequestBody::AssetUploadToken(body) => {
+            request.asset_upload_token_retrieve_request = Some(body)
+        }
         RequestBody::TokenRegistration(body) => request.token_registration_body = Some(body),
         RequestBody::FunctionInvoke(body) => request.code_function_invoke_request = Some(body),
     }

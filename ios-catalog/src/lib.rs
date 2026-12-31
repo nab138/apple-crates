@@ -9,7 +9,7 @@
 
 mod download;
 
-pub use download::{DownloadError, Expected, Progress, download, remote_size};
+pub use download::{DownloadError, Expected, Progress, download, is_verified, remote_size};
 
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -168,7 +168,7 @@ impl Catalog {
                 }
             }
         }
-        releases.sort_by(|a, b| version_key(&b.version).cmp(&version_key(&a.version)));
+        releases.sort_by_key(|b| std::cmp::Reverse(version_key(&b.version)));
         releases
     }
 }

@@ -6,7 +6,7 @@ use crate::adjust::adjust_image;
 use crate::buffer::Buffer;
 use crate::error::{BuildError, Result};
 use crate::fixups::process_fixups;
-use crate::header::{plan_header, unix_thread, update_linkedit_segment, write_header};
+use crate::header::{Thread, plan_header, unix_thread, update_linkedit_segment, write_header};
 use crate::image::{Image, KERNEL_ID, dependency_closure};
 use crate::layout::{RegionKind, assign_addresses, assign_segment_addresses, assign_segments};
 use crate::linkedit::optimize_linkedit;
@@ -105,7 +105,10 @@ pub fn build(kernel: &[u8], kexts: &[Kext], options: &BuildOptions) -> Result<Ve
         &images,
         &mut regions,
         &header_layout,
-        thread.as_deref(),
+        thread.as_deref().map(|data| Thread {
+            data,
+            set_x16: options.set_thread_x16,
+        }),
         cpu_subtype,
         options.platform,
     )?;
@@ -446,5 +449,39 @@ mod tests {
     #[test]
     fn the_same_inputs_link_to_the_same_bytes() {
         assert_eq!(link(Layout::KernelLast).0, link(Layout::KernelLast).0);
+    }
+
+    #[test]
+    fn thread_x16_is_written_and_detected() {
+        let kexts = [
+            kext_input("com.example.b", "B", 0x1_0000, &["com.apple.kernel"]),
+            kext_input("com.example.a", "A", 0x1_0000, &["com.apple.kernel"]),
+        ];
+        let thread_x16 = |built: &[u8]| {
+            let slice = Slice::parse(built.to_vec()).unwrap();
+            let thread = slice
+                .load_commands()
+                .into_iter()
+                .find(|command| command.command == macho::LC_UNIXTHREAD)
+                .unwrap();
+            u64::from_le_bytes(
+                thread.data[16 + 8 * 16..16 + 8 * 17]
+                    .try_into()
+                    .expect("eight bytes"),
+            )
+        };
+
+        let (plain, _) = link(Layout::KernelLast);
+        assert_eq!(thread_x16(&plain), 0);
+        assert!(!BuildOptions::from_base(&plain).unwrap().set_thread_x16);
+
+        let mut options = BuildOptions::new(Layout::KernelLast);
+        options.set_thread_x16 = true;
+        let with_x16 = build(&kernel(), &kexts, &options).unwrap();
+        let slice = Slice::parse(with_x16.clone()).unwrap();
+        let entries = slice.fileset_entries().unwrap();
+        let kernel_text_exec = text_exec(&with_x16, entries[0].file_offset);
+        assert_eq!(thread_x16(&with_x16), kernel_text_exec);
+        assert!(BuildOptions::from_base(&with_x16).unwrap().set_thread_x16);
     }
 }
