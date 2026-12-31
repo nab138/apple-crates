@@ -11,6 +11,8 @@
 //! surfaced here but filled in as those capabilities land — a frontend can show
 //! the tree now and gain names/content without changing shape.
 
+#[cfg(feature = "pcs")]
+use cloudkit::ChunkKey;
 use cloudkit::proto::RecordIdentifier;
 use cloudkit::{CloudKitError, CloudKitSession, DecodedRecord, DownloadedFile};
 
