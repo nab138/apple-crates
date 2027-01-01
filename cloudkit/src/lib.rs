@@ -5,13 +5,18 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 mod message;
+mod mmcs;
+mod mmcs_put;
 pub mod proto;
 mod record;
 mod request;
+mod upload;
 mod wire;
 
+pub use mmcs::*;
 pub use record::*;
 pub use request::*;
+pub use upload::*;
 pub use wire::WireError;
 
 /// Numeric account ID returned by iCloud, distinct from GrandSlam's alternate ID.
@@ -94,6 +99,14 @@ pub struct Container<'lt> {
 pub const CLOUD_DOCS: Container<'static> = Container {
     identifier: "com.apple.clouddocs",
     bundle_id: "com.apple.CloudDocs",
+    database: Database::Private,
+};
+
+/// The iCloud Photos container; its library lives in the `PrimarySync` zone. The server
+/// accepts any bundle id for it; Photos' own is the container id.
+pub const PHOTOS: Container<'static> = Container {
+    identifier: "com.apple.photos.cloud",
+    bundle_id: "com.apple.photos.cloud",
     database: Database::Private,
 };
 
@@ -344,6 +357,11 @@ impl<'adi, 'container> CloudKitSession<'adi, 'container> {
         Ok((record.record_type, record.field_names))
     }
 
+    /// The per-device identifier CloudKit knows this computer by.
+    pub fn device_id(&self) -> String {
+        self.device_identifier.clone()
+    }
+
     pub fn http_request_builder(&self, method: Method, url: &str) -> RequestBuilder {
         self.account_http_session.http_request_builder(method, url)
     }
@@ -399,16 +417,47 @@ impl<'adi, 'container> CloudKitSession<'adi, 'container> {
         path: &str,
         body: RequestBody,
     ) -> Result<Vec<u8>, CloudKitError> {
+        self.post_operations(base, path, vec![body])
+            .await?
+            .into_iter()
+            .next()
+            .ok_or(CloudKitError::EmptyResponse)
+    }
+
+    /// Several operations in one request, answered by one response each, in order. CloudDocs
+    /// asks for some changes together: a file's two records are only deleted as a pair.
+    async fn post_operations(
+        &self,
+        base: &str,
+        path: &str,
+        bodies: Vec<RequestBody>,
+    ) -> Result<Vec<Vec<u8>>, CloudKitError> {
+        self.post_operations_with(base, path, bodies, &[]).await
+    }
+
+    /// [`Self::post_operations`] with more HTTP headers. An operation names itself with
+    /// `X-Apple-Operation-ID` and `X-Apple-Operation-Group-ID`, and the MMCS calls that follow it
+    /// (`getComplete`, `putComplete`) repeat them to say which operation they belong to.
+    async fn post_operations_with(
+        &self,
+        base: &str,
+        path: &str,
+        bodies: Vec<RequestBody>,
+        headers: &[(&str, String)],
+    ) -> Result<Vec<Vec<u8>>, CloudKitError> {
+        let Some(body) = bodies.first() else {
+            return Ok(Vec::new());
+        };
         // A record/retrieve that requests assets needs the MMCS options header so
         // the response carries the pre-built download requests.
         let asset_download = matches!(
-            &body,
+            body,
             RequestBody::RecordRetrieve(request) if request.assets_to_download.is_some()
         );
         // The CKCodeService router dispatches on the function routing hint
         // (`<service>/<function>`), not the protobuf body, so a code/invoke needs
         // it as a header or the router 503s with nothing to route to.
-        let routing_hint = match &body {
+        let routing_hint = match body {
             RequestBody::FunctionInvoke(request) => Some(format!(
                 "{}/{}",
                 request.service_name.as_deref().unwrap_or_default(),
@@ -428,9 +477,21 @@ impl<'adi, 'container> CloudKitSession<'adi, 'container> {
             device_hardware_id: self.device_hardware_id.clone(),
             asset_download,
         };
-        let operation_uuid = uuid::Uuid::new_v4().to_string().to_uppercase();
-        let request = encode_request_operation(&header, &operation_uuid, body);
-        let framed = wire::frame(&[request]);
+        let count = bodies.len();
+        let requests: Vec<Vec<u8>> = bodies
+            .into_iter()
+            .enumerate()
+            .map(|(index, body)| {
+                let operation_uuid = uuid::Uuid::new_v4().to_string().to_uppercase();
+                encode_request_operation_in(
+                    (index == 0).then_some(&header),
+                    &operation_uuid,
+                    body,
+                    index + 1 == count,
+                )
+            })
+            .collect();
+        let framed = wire::frame(&requests);
         // cloudd gzips the request body; the edge expects Content-Encoding: gzip.
         let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
         std::io::Write::write_all(&mut encoder, &framed).map_err(CloudKitError::Gzip)?;
@@ -442,6 +503,9 @@ impl<'adi, 'container> CloudKitSession<'adi, 'container> {
             .header("Content-Encoding", "gzip");
         if let Some(hint) = &routing_hint {
             builder = builder.header("X-CloudKit-FunctionRoutingHint", hint);
+        }
+        for (name, value) in headers {
+            builder = builder.header(*name, value);
         }
         let response = builder.body(gzipped).send().await?;
         let status = response.status();
@@ -458,8 +522,13 @@ impl<'adi, 'container> CloudKitSession<'adi, 'container> {
             });
         }
         let messages = wire::deframe(&body)?;
-        let first = messages.first().ok_or(CloudKitError::EmptyResponse)?;
-        Ok(first.to_vec())
+        if messages.is_empty() {
+            return Err(CloudKitError::EmptyResponse);
+        }
+        Ok(messages
+            .into_iter()
+            .map(|message| message.to_vec())
+            .collect())
     }
 
     /// Invoke a CloudKit server function via `code/invoke`. Octagon calls
@@ -517,6 +586,135 @@ impl<'adi, 'container> CloudKitSession<'adi, 'container> {
         decode_record_retrieve_response(&raw)
     }
 
+    /// `record/save` (op 210): create a record, or change one by naming the protection tags of
+    /// the record and the zone it was read with. The server answers with the record it now holds.
+    pub async fn record_save(
+        &self,
+        request: proto::RecordSaveRequest,
+    ) -> Result<DecodedRecord, CloudKitError> {
+        let raw = self
+            .post_operation(
+                &self.client_base,
+                "record/save",
+                RequestBody::RecordSave(request),
+            )
+            .await?;
+        decode_record_save_response(&raw)
+    }
+
+    /// `record/delete` for several records in one request. CloudDocs deletes a file's content and
+    /// structure records only together, so they go in one call.
+    pub async fn record_delete_many(
+        &self,
+        records: Vec<proto::RecordIdentifier>,
+    ) -> Result<(), CloudKitError> {
+        let bodies = records
+            .into_iter()
+            .map(|record| {
+                RequestBody::RecordDelete(proto::RecordDeleteRequest {
+                    record: Some(record),
+                })
+            })
+            .collect();
+        for raw in self
+            .post_operations(&self.client_base, "record/delete", bodies)
+            .await?
+        {
+            record::decode_response(&raw)?;
+        }
+        Ok(())
+    }
+
+    /// `record/save` for several records in one request, answered in order.
+    pub async fn record_save_many(
+        &self,
+        requests: Vec<proto::RecordSaveRequest>,
+    ) -> Result<Vec<DecodedRecord>, CloudKitError> {
+        let bodies = requests.into_iter().map(RequestBody::RecordSave).collect();
+        self.post_operations(&self.client_base, "record/save", bodies)
+            .await?
+            .iter()
+            .map(|raw| decode_record_save_response(raw))
+            .collect()
+    }
+
+    /// `record/delete` (op 214): remove a record. Nothing comes back but success.
+    pub async fn record_delete(
+        &self,
+        record: proto::RecordIdentifier,
+    ) -> Result<(), CloudKitError> {
+        let raw = self
+            .post_operation(
+                &self.client_base,
+                "record/delete",
+                RequestBody::RecordDelete(proto::RecordDeleteRequest {
+                    record: Some(record),
+                }),
+            )
+            .await?;
+        // A rejected delete is an error result; there is no body to read otherwise.
+        record::decode_response(&raw).map(|_| ())
+    }
+
+    /// Replay one pre-built, self-authorizing MMCS request.
+    async fn fetch(
+        client: &reqwest::Client,
+        request: &AssetRequest,
+    ) -> Result<Vec<u8>, CloudKitError> {
+        Self::send(client, request, None).await
+    }
+
+    /// Replay a container's request for bytes `start..end` of the container only. The server
+    /// answers with just those bytes when it honours the range; the request's own range is
+    /// replaced, not the signed parts of the URL.
+    pub(crate) async fn fetch_range(
+        client: &reqwest::Client,
+        request: &AssetRequest,
+        start: usize,
+        end: usize,
+    ) -> Result<Vec<u8>, CloudKitError> {
+        Self::send(client, request, Some((start, end))).await
+    }
+
+    async fn send(
+        client: &reqwest::Client,
+        request: &AssetRequest,
+        range: Option<(usize, usize)>,
+    ) -> Result<Vec<u8>, CloudKitError> {
+        let mut builder = client.request(Method::GET, request.url());
+        for (name, value) in &request.headers {
+            // reqwest manages these from the URL/connection itself.
+            if name.eq_ignore_ascii_case("host")
+                || name.eq_ignore_ascii_case("connection")
+                || name.eq_ignore_ascii_case("proxy-connection")
+            {
+                continue;
+            }
+            if range.is_some() && name.eq_ignore_ascii_case("range") {
+                continue;
+            }
+            builder = builder.header(name, value);
+        }
+        if let Some((start, end)) = range {
+            // The container may be a part of the stored object: its own range says where it
+            // starts, and the chunk offsets count from there.
+            let base = request
+                .headers
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("range"))
+                .and_then(|(_, value)| value.strip_prefix("bytes="))
+                .and_then(|range| range.split('-').next())
+                .and_then(|first| first.parse::<usize>().ok())
+                .unwrap_or(0);
+            builder = builder.header(
+                "Range",
+                format!("bytes={}-{}", base + start, base + end - 1),
+            );
+        }
+        let response = builder.send().await?.error_for_status()?;
+        Ok(response.bytes().await?.to_vec())
+    }
+
     /// Download an asset's content by replaying its pre-built MMCS requests and
     /// concatenating the chunks in range order (MMCS "approach A": each request
     /// from the `CKDPAsset` is self-authorizing, so no separate authorize step is
@@ -529,32 +727,20 @@ impl<'adi, 'container> CloudKitSession<'adi, 'container> {
     ) -> Result<Vec<u8>, CloudKitError> {
         let mut content = Vec::new();
         for request in requests {
-            let mut builder = client.request(Method::GET, request.url());
-            for (name, value) in &request.headers {
-                // reqwest manages these from the URL/connection itself.
-                if !name.eq_ignore_ascii_case("host")
-                    && !name.eq_ignore_ascii_case("connection")
-                    && !name.eq_ignore_ascii_case("proxy-connection")
-                {
-                    builder = builder.header(name, value);
-                }
-            }
-            let response = builder.send().await?.error_for_status()?;
-            content.extend_from_slice(&response.bytes().await?);
+            content.extend_from_slice(&Self::fetch(client, request).await?);
         }
         Ok(content)
     }
 
-    /// Fetch and download a file record's content in one call: `record/retrieve`
-    /// with asset download authorized, then replay the MMCS requests the server
-    /// returns. Returns the raw (PCS-encrypted) bytes, or `None` when the record
-    /// has no downloadable content. The pre-built requests live at the response
-    /// level (alongside the record), so this reads them from the raw response.
-    pub async fn download_file(
+    /// Fetch a record and authorize the download of its `asset_field` asset (Drive's
+    /// `fileContent`, a Photos original's `resOriginalRes`): `record/retrieve` with asset
+    /// download authorized. Nothing is downloaded; see [`AuthorizedAsset::fetch`]. `None` when the
+    /// record has no such asset.
+    pub async fn authorize_file(
         &self,
-        client: &reqwest::Client,
         record: proto::RecordIdentifier,
-    ) -> Result<Option<Vec<u8>>, CloudKitError> {
+        asset_field: &str,
+    ) -> Result<Option<AuthorizedAsset>, CloudKitError> {
         let raw = self
             .post_operation(
                 &self.client_base,
@@ -562,11 +748,37 @@ impl<'adi, 'container> CloudKitSession<'adi, 'container> {
                 RequestBody::RecordRetrieve(record_retrieve_request(record, true)),
             )
             .await?;
-        let requests = find_asset_requests(&raw);
-        if requests.is_empty() {
+        let record = decode_record_retrieve_response(&raw)?;
+        let Some(asset) = record
+            .assets
+            .iter()
+            .find(|asset| asset.field_name == asset_field)
+            .cloned()
+        else {
             return Ok(None);
-        }
-        Ok(Some(self.download_asset(client, &requests).await?))
+        };
+        let Some(file) = AuthorizedFile::from_response(&raw, &asset.signature)? else {
+            return Ok(None);
+        };
+        Ok(Some(AuthorizedAsset::new(record, asset, file)))
+    }
+
+    /// [`authorize_file`](Self::authorize_file), then download every chunk.
+    pub async fn download_file(
+        &self,
+        client: &reqwest::Client,
+        record: proto::RecordIdentifier,
+        asset_field: &str,
+    ) -> Result<Option<DownloadedFile>, CloudKitError> {
+        let Some(authorized) = self.authorize_file(record, asset_field).await? else {
+            return Ok(None);
+        };
+        let ordinals: Vec<usize> = (0..authorized.chunk_count()).collect();
+        Ok(Some(DownloadedFile {
+            chunks: authorized.fetch(client, &ordinals).await?,
+            record: authorized.record,
+            asset: authorized.asset,
+        }))
     }
 
     /// `query/retrieve` with `ListRecordsInFolder` (op 220) → the child records
@@ -634,6 +846,9 @@ impl<'adi, 'container> CloudKitSession<'adi, 'container> {
                 )),
             )
             .await?;
+        if let Some(path) = std::env::var_os("CLOUDKIT_RAW_SYNC_DUMP") {
+            let _ = std::fs::write(path, &raw);
+        }
         decode_record_changes_response(&raw)
     }
 
@@ -695,6 +910,8 @@ pub enum CloudKitError {
     Wire(#[from] wire::WireError),
     #[error("could not decode CloudKit response: {0}")]
     Decode(#[from] quick_protobuf::Error),
+    #[error("malformed MMCS response: {0}")]
+    Mmcs(String),
     #[error("CloudKit returned an empty response")]
     EmptyResponse,
     #[error("CloudKit operation returned an error result: {0}")]

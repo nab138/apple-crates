@@ -8,6 +8,7 @@ use chrono::{Local, SecondsFormat};
 use plist::{Dictionary, Value};
 use reqwest::header::{HeaderMap, InvalidHeaderValue};
 use reqwest::{Client, ClientBuilder, Method, RequestBuilder};
+use std::sync::Arc;
 use thiserror::Error;
 
 const SIMULATED_AUTHENTICATION_FRAMEWORK_INFORMATION: BundleInformation =
@@ -21,6 +22,37 @@ pub struct AppleError {
     pub code: i64,
     pub subcode: Option<i64>,
     pub message: String,
+}
+
+/// Retry information returned with HTTP 503, without retaining the request or credentials.
+#[derive(Debug, thiserror::Error)]
+#[error("The Apple service is temporarily unavailable (HTTP 503)")]
+pub struct ServiceUnavailable {
+    pub retry_after: Option<std::time::Duration>,
+}
+
+impl ServiceUnavailable {
+    pub(crate) fn from_response(response: &reqwest::Response) -> Option<Self> {
+        if response.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE {
+            let retry_after = response
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| match value.trim().parse::<u64>() {
+                    Ok(seconds) => Some(std::time::Duration::from_secs(seconds)),
+                    Err(_) => chrono::DateTime::parse_from_rfc2822(value)
+                        .ok()
+                        .map(|date| {
+                            (date.with_timezone(&chrono::Utc) - chrono::Utc::now())
+                                .to_std()
+                                .unwrap_or_default()
+                        }),
+                });
+            Some(ServiceUnavailable { retry_after })
+        } else {
+            None
+        }
+    }
 }
 
 /// Parse the Status field of an Apple server Response.
@@ -46,6 +78,8 @@ pub fn parse_status(status_dict: &Dictionary) -> Result<(), AppleError> {
 pub struct BasicHTTPSession {
     // Its headers are baked into the client, so none of these can change on their own.
     client: Client,
+    client_builder: Arc<dyn Fn() -> ClientBuilder + Send + Sync>,
+    client_headers: HeaderMap,
     device: Device,
     application_information: BundleInformation,
 }
@@ -96,29 +130,42 @@ fn client_default_headers(
     Ok(headers)
 }
 
+fn build_client(
+    client_builder: ClientBuilder,
+    headers: &HeaderMap,
+) -> Result<Client, reqwest::Error> {
+    client_builder
+        .redirect(reqwest::redirect::Policy::none())
+        .default_headers(headers.clone())
+        .connection_verbose(false)
+        .build()
+}
+
 impl BasicHTTPSession {
-    /// Builds the client from `client_builder`, which the caller configures as it likes
-    /// (root certificates, proxy, timeouts…). This sets what Apple's servers rely on: no
-    /// redirection, and the default headers that identify the device and the application.
-    /// Headers set on `client_builder` as defaults are replaced, so send other ones per request.
+    /// Calls `client_builder` initially and when rebuilding the client, preserving caller
+    /// settings (root certificates, proxy, timeouts…). This disables redirection and sets
+    /// the default device/application headers. Send other headers per request.
     pub fn new(
-        client_builder: ClientBuilder,
+        client_builder: impl Fn() -> ClientBuilder + Send + Sync + 'static,
         device: Device,
         application_information: BundleInformation,
     ) -> Result<Self, HTTPSessionCreationError> {
-        let headers = client_default_headers(&device, &application_information)?;
-
-        let client = client_builder
-            .redirect(reqwest::redirect::Policy::none())
-            .default_headers(headers)
-            .connection_verbose(false)
-            .build()?;
+        let client_headers = client_default_headers(&device, &application_information)?;
+        let client = build_client(client_builder(), &client_headers)?;
 
         Ok(BasicHTTPSession {
             client,
+            client_builder: Arc::new(client_builder),
+            client_headers,
             device,
             application_information,
         })
+    }
+
+    /// Replace this session's client with a fresh connection pool and the same configuration.
+    pub fn rebuild_client(&mut self) -> Result<(), reqwest::Error> {
+        self.client = build_client((self.client_builder)(), &self.client_headers)?;
+        Ok(())
     }
 
     pub fn client(&self) -> &Client {

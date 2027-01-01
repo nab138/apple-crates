@@ -2,7 +2,7 @@
 // export.go a8b76580904cdec5a634a9bbc9e8e976d80ddf06 (MIT). It rebuilds a fileset entry of an
 // MH_FILESET kernelcache as the standalone Mach-O ld64 would have written. References and extra
 // symbols come from the caller; this layer recovers and names nothing.
-use crate::bytes::{get_u32, pad_to_length, put_u32, put_u64};
+use crate::bytes::{get_u32, get_u64, pad_to_length, put_u32, put_u64};
 use crate::error::{Error, Result, malformed};
 use crate::image::{
     ARM_THREAD_STATE64, CPU_TYPE_ARM64, HEADER_SIZE, Header, Image, KernelCollection,
@@ -419,10 +419,8 @@ impl<'lt> ImageExport<'lt> {
                 fields = &[8, 16, 24, 32, 40];
                 skip_zero = true;
             }
-            LC_DYLD_CHAINED_FIXUPS | LC_FUNCTION_VARIANTS => {
-                if !self.source.is_in_cache() {
-                    fields = &[8];
-                }
+            LC_DYLD_CHAINED_FIXUPS | LC_FUNCTION_VARIANTS if !self.source.is_in_cache() => {
+                fields = &[8];
             }
             LC_CODE_SIGNATURE
             | LC_ENCRYPTION_INFO
@@ -434,10 +432,18 @@ impl<'lt> ImageExport<'lt> {
             | LC_LINKER_OPTIMIZATION_HINT
             | LC_DYLD_EXPORTS_TRIE => fields = &[8],
             LC_FILESET_ENTRY => {
-                let moved = self.remap(crate::bytes::get_u64(&load.bytes, 16), true, false)?;
+                let moved = self.remap(get_u64(&load.bytes, 16), true, false)?;
                 put_u64(&mut load.bytes, 16, moved);
             }
             LC_UNIXTHREAD => {
+                // An iOS 27 collection's thread also carries x16, the start of the kernel's
+                // `__TEXT_EXEC` (written by macOS 27's kmutil). A standalone kernel has none,
+                // so clear it along with remapping pc.
+                let text_exec = self
+                    .mappings
+                    .iter()
+                    .find(|mapping| mapping.original.name == "__TEXT_EXEC")
+                    .map(|mapping| mapping.original.vm_address);
                 let mut position = 8;
                 while position < load.bytes.len() {
                     if position + 8 > load.bytes.len()
@@ -448,16 +454,20 @@ impl<'lt> ImageExport<'lt> {
                         return Err(self.invalid("an ARM thread state is unexpected"));
                     }
                     let registers = position + 8;
-                    if load.bytes[registers..registers + 256]
-                        .iter()
-                        .all(|byte| *byte == 0)
+                    let x16 = registers + 16 * 8;
+                    let x16_value = get_u64(&load.bytes, x16);
+                    if load.bytes[registers..x16].iter().all(|byte| *byte == 0)
+                        && load.bytes[x16 + 8..registers + 256]
+                            .iter()
+                            .all(|byte| *byte == 0)
                         && load.bytes[registers + 264..registers + 272]
                             .iter()
                             .all(|byte| *byte == 0)
-                        && let Ok(pc) =
-                            self.remap_address(crate::bytes::get_u64(&load.bytes, registers + 256))
+                        && (x16_value == 0 || Some(x16_value) == text_exec)
+                        && let Ok(pc) = self.remap_address(get_u64(&load.bytes, registers + 256))
                     {
                         put_u64(&mut load.bytes, registers + 256, pc);
+                        put_u64(&mut load.bytes, x16, 0);
                     }
                     position += 280;
                 }

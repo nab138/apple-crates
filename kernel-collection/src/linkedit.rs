@@ -116,13 +116,13 @@ pub fn optimize_linkedit(
         );
         for (command, id, _) in command_offsets(buffer, header) {
             match id {
-                LC_SEGMENT_64 => {
-                    if buffer.bytes[command + 8..command + 24] == *b"__LINKEDIT\0\0\0\0\0\0" {
-                        buffer.set_u64(command + 24, address);
-                        buffer.set_u64(command + 32, unaligned_size as u64);
-                        buffer.set_u64(command + 40, start as u64);
-                        buffer.set_u64(command + 48, unaligned_size as u64);
-                    }
+                LC_SEGMENT_64
+                    if buffer.bytes[command + 8..command + 24] == *b"__LINKEDIT\0\0\0\0\0\0" =>
+                {
+                    buffer.set_u64(command + 24, address);
+                    buffer.set_u64(command + 32, unaligned_size as u64);
+                    buffer.set_u64(command + 40, start as u64);
+                    buffer.set_u64(command + 48, unaligned_size as u64);
                 }
                 LC_SYMTAB => {
                     buffer.set_u32(command + 8, (start + symbol_table_offset) as u32);

@@ -1,0 +1,29 @@
+[package]
+name = "aea"
+license = "MPL-2.0"
+version.workspace = true
+description = "Apple Encrypted Archive (AEA1) reader with on-demand, random-access decryption, and the key retrieval for archives that name a key service"
+edition = "2024"
+repository.workspace = true
+
+[features]
+# The async key download (`fetch_key`); the reader itself stays synchronous and runtime-free.
+fetch-key = ["dep:reqwest"]
+
+[dependencies]
+aes.workspace = true
+aes-gcm.workspace = true
+base64 = "0.22.1"
+ctr = "0.10"
+hkdf = "0.13"
+hmac.workspace = true
+lzfse_rust = "0.2"
+p256 = { version = "0.13", features = ["ecdh", "pem"] }
+reqwest = { workspace = true, optional = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["time"] }

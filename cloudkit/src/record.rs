@@ -34,30 +34,38 @@ impl AssetRequest {
 }
 
 impl AssetRequest {
-    /// An MMCS download request is a GET to an icloud-content host.
-    fn from_message(message: proto::AssetDownloadRequest) -> Option<Self> {
+    /// An MMCS download request found by shape while scanning a response: a GET to an
+    /// icloud-content host.
+    pub(crate) fn from_message(message: proto::AssetDownloadRequest) -> Option<Self> {
+        message
+            .host
+            .as_deref()
+            .is_some_and(|host| host.contains("content"))
+            .then(|| Self::from_container_message(message))
+            .flatten()
+    }
+
+    /// The request of an MMCS container: a GET for a path on its storage host, which is not
+    /// always an icloud-content one (chunks also live on S3 and Apple object storage).
+    pub(crate) fn from_container_message(message: proto::AssetDownloadRequest) -> Option<Self> {
         let (host, method, path) = (message.host?, message.method?, message.path?);
-        if method == "GET" && host.contains("content") && path.starts_with('/') {
-            Some(AssetRequest {
-                scheme: message.scheme.unwrap_or_else(|| String::from("https")),
-                host,
-                port: message.port.map_or(443, |port| port as u16),
-                method,
-                path,
-                headers: message
-                    .headers
-                    .into_iter()
-                    .filter_map(|header| {
-                        Some((
-                            header.name.filter(|name| !name.is_empty())?,
-                            header.value.unwrap_or_default(),
-                        ))
-                    })
-                    .collect(),
-            })
-        } else {
-            None
-        }
+        (method == "GET" && path.starts_with('/')).then(|| AssetRequest {
+            scheme: message.scheme.unwrap_or_else(|| String::from("https")),
+            host,
+            port: message.port.map_or(443, |port| port as u16),
+            method,
+            path,
+            headers: message
+                .headers
+                .into_iter()
+                .filter_map(|header| {
+                    Some((
+                        header.name.filter(|name| !name.is_empty())?,
+                        header.value.unwrap_or_default(),
+                    ))
+                })
+                .collect(),
+        })
     }
 }
 
@@ -115,6 +123,10 @@ pub struct DecodedAsset {
     /// MMCS content host, e.g. `https://p154-content.icloud.com:443`.
     pub content_base_url: String,
     pub has_protection_info: bool,
+    /// The asset's `protectionInfo` bytes: the asset key, wrapped by the record's key.
+    pub protection_info: Option<Vec<u8>>,
+    /// The signature of the file's reference object, when it has one.
+    pub reference_signature: Option<Vec<u8>>,
 }
 
 impl DecodedAsset {
@@ -133,6 +145,8 @@ impl DecodedAsset {
             download_token: asset.download_token.unwrap_or_default(),
             content_base_url: asset.content_base_url.unwrap_or_default(),
             has_protection_info: asset.protection_info.is_some(),
+            protection_info: asset.protection_info.and_then(|info| info.data),
+            reference_signature: asset.reference_signature,
         }
     }
 }
@@ -157,6 +171,13 @@ pub struct DecodedRecord {
     /// The record's `protectionInfo` DER — the per-record PCS protection that
     /// wraps this record's field key.
     pub protection_info: Option<Vec<u8>>,
+    /// The file extension, kept apart from the (encrypted) basename. `None` for a folder or a
+    /// file without one.
+    pub extension: Option<String>,
+    /// The file's `executable` flag.
+    pub executable: bool,
+    /// Whether the file may be changed (`writable`); `true` when the record does not say.
+    pub writable: bool,
     pub field_names: Vec<String>,
     /// Every field's value by name, for record types (like `tlkshare`) the
     /// Drive-specific fields above don't cover.
@@ -202,6 +223,7 @@ impl From<proto::Record> for DecodedRecord {
                 .unwrap_or_default(),
             has_protection_info: record.protection_info.is_some(),
             protection_info: record.protection_info.and_then(|info| info.data),
+            writable: true,
             ..Default::default()
         };
         for field in record.record_field {
@@ -215,6 +237,15 @@ impl From<proto::Record> for DecodedRecord {
                         decoded.birthtime = value.signed_value.map(|number| number as u64)
                     }
                     "mtime" => decoded.mtime = value.signed_value.map(|number| number as u64),
+                    "extension" => {
+                        decoded.extension = value
+                            .string_value
+                            .as_deref()
+                            .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
+                            .filter(|extension| !extension.is_empty())
+                    }
+                    "executable" => decoded.executable = value.signed_value.unwrap_or(0) != 0,
+                    "writable" => decoded.writable = value.signed_value.unwrap_or(1) != 0,
                     "parent" => {
                         decoded.parent = value
                             .reference_value
@@ -251,7 +282,9 @@ pub struct DriveZone {
 /// Parse a `ResponseOperation` and surface an operation-level failure as an
 /// error. CKDP's success code is 1; a response without a result is taken as a
 /// success.
-fn decode_response(response_operation: &[u8]) -> Result<proto::ResponseOperation, CloudKitError> {
+pub(crate) fn decode_response(
+    response_operation: &[u8],
+) -> Result<proto::ResponseOperation, CloudKitError> {
     let response: proto::ResponseOperation = message::decode(response_operation)?;
     match response.result.as_ref().and_then(|result| result.code) {
         None | Some(1) => Ok(response),
@@ -275,7 +308,7 @@ pub fn decode_zone_retrieve_response(
         .and_then(|response| response.zone)
         .ok_or(CloudKitError::EmptyResponse)?;
     let metadata = zone.metadata.unwrap_or_default();
-    let identifier = zone.zone.or(metadata.zone).unwrap_or_default();
+    let identifier = metadata.zone.unwrap_or_default();
     let name_of = |identifier: Option<proto::Identifier>| {
         identifier
             .and_then(|identifier| identifier.name)
@@ -296,6 +329,26 @@ pub fn decode_record_retrieve_response(
         .record_retrieve_response
         .and_then(|response| response.record)
         .map(DecodedRecord::from)
+        .ok_or(CloudKitError::EmptyResponse)
+}
+
+/// Decode a `record/save` (op 210) response into the record as the server now holds it.
+pub fn decode_record_save_response(
+    response_operation: &[u8],
+) -> Result<DecodedRecord, CloudKitError> {
+    decode_response(response_operation)?
+        .record_save_response
+        .and_then(|response| response.server_fields)
+        .map(DecodedRecord::from)
+        .ok_or(CloudKitError::EmptyResponse)
+}
+
+/// Decode an `asset/retrieve/token` (op 230) response.
+pub fn decode_asset_upload_response(
+    response_operation: &[u8],
+) -> Result<proto::AssetUploadTokenRetrieveResponse, CloudKitError> {
+    decode_response(response_operation)?
+        .asset_upload_token_retrieve_response
         .ok_or(CloudKitError::EmptyResponse)
 }
 
@@ -331,8 +384,18 @@ pub fn decode_record_changes_response(
         records: changes
             .changes
             .into_iter()
-            .filter_map(|change| change.record)
-            .map(DecodedRecord::from)
+            .filter_map(|change| match change.record {
+                Some(record) => Some(DecodedRecord::from(record)),
+                // A record deleted for good: only its name is left, and no type.
+                None => change
+                    .record_identifier
+                    .and_then(|identifier| identifier.name)
+                    .and_then(|name| name.name)
+                    .map(|record_name| DecodedRecord {
+                        record_name,
+                        ..Default::default()
+                    }),
+            })
             .collect(),
         continuation_token: changes.sync_continuation_token,
     })
@@ -416,6 +479,7 @@ mod tests {
             protection_info: Some(proto::ProtectionInfo {
                 data: Some(vec![9, 9]),
             }),
+            ..Default::default()
         }
     }
 
@@ -468,15 +532,31 @@ mod tests {
         );
         let changes = message::encode(&proto::ResponseOperation {
             record_retrieve_changes_response: Some(proto::RecordRetrieveChangesResponse {
-                changes: vec![proto::RecordChange {
-                    record: Some(folder_record()),
-                }],
+                changes: vec![
+                    proto::RecordChange {
+                        record: Some(folder_record()),
+                        ..Default::default()
+                    },
+                    // A deletion: the identifier and the type, no record.
+                    proto::RecordChange {
+                        record_identifier: Some(proto::RecordIdentifier::new(
+                            "documentContent/U9",
+                            proto::RecordZoneIdentifier::cloud_docs("_user"),
+                        )),
+                        type_pb: name("content"),
+                        change_type: Some(3),
+                        ..Default::default()
+                    },
+                ],
                 sync_continuation_token: Some(vec![5]),
             }),
             ..Default::default()
         });
         let changes = decode_record_changes_response(&changes).unwrap();
-        assert_eq!(changes.records.len(), 1);
+        assert_eq!(changes.records.len(), 2);
+        // The deletion is a record with a name and no type, which the daemon takes as a tombstone.
+        assert_eq!(changes.records[1].record_name, "documentContent/U9");
+        assert!(changes.records[1].record_type.is_empty());
         assert_eq!(changes.continuation_token, Some(vec![5]));
     }
 
@@ -502,7 +582,6 @@ mod tests {
                             data: Some(vec![7]),
                         }),
                     }),
-                    zone: None,
                 }),
             }),
             ..Default::default()

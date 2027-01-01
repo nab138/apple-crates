@@ -4,7 +4,7 @@ use futures_util::{StreamExt, stream};
 use transparency_log::pcc::{DigestAlgorithm, Release};
 
 /// How many manifests are read at the same time.
-const SIMULTANEOUS: usize = 8;
+const SIMULTANEOUS: usize = 16;
 
 /// Where Apple serves cloudOS restore images. The log lists other kinds of images for the same
 /// releases, such as confidential computing images on other hosts.
@@ -131,13 +131,8 @@ mod tests {
         // The image is the newest release's that carries it.
         assert_eq!(images[1].pcc.as_ref().unwrap().index, 20);
         assert_eq!(images[0].digest, Some(Digest::SHA256("ab".repeat(32))));
-        assert!(
-            images[0]
-                .licence
-                .as_ref()
-                .unwrap()
-                .title
-                .contains("non-commercial")
-        );
+        let licence = images[0].licence.as_ref().unwrap();
+        assert_eq!(licence.title, "Private Cloud Compute research use");
+        assert!(!licence.agreement);
     }
 }

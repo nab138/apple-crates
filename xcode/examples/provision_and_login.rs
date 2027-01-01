@@ -5,7 +5,8 @@ use grandslam::device::{Device, OperatingSystemInfo};
 use grandslam::http_session::AnisetteHTTPSession;
 use grandslam::url_bag::IDMSEnvironment;
 use grandslam::{
-    AccountHTTPSession, AccountIdentifier, Authentication, LoginCredential, authenticate,
+    AccountHTTPSession, AccountIdentifier, Authentication, LoginCredential, LoginPurpose,
+    authenticate,
 };
 use std::env;
 use xcode::{ViewDeveloperAction, XcodeSession};
@@ -40,7 +41,7 @@ async fn grandslam_test(
         IDMSEnvironment::Production.bag_url_v1(),
         &AccountIdentifier::AppleID(apple_id.to_string()),
         LoginCredential::Password(password),
-        None,
+        LoginPurpose::SIGN_IN,
     )
     .await?;
 

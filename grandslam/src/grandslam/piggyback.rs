@@ -416,7 +416,7 @@ mod tests {
 
     fn identity_session(adi_proxy: &UnprovisionedADI) -> IdentityHTTPSession<'_> {
         let basic_http_session = BasicHTTPSession::new(
-            reqwest::Client::builder(),
+            reqwest::Client::builder,
             device(),
             AUTH_KIT_BUNDLE_INFORMATION,
         )
@@ -440,7 +440,7 @@ mod tests {
             .anisette_http_session
             .http_session
             .basic_http_session = BasicHTTPSession::new(
-            reqwest::Client::builder(),
+            reqwest::Client::builder,
             Device {
                 locale: Locale {
                     language: "fr_CA".to_string(),

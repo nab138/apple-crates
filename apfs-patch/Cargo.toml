@@ -8,3 +8,7 @@ edition = "2024"
 
 [dependencies]
 thiserror.workspace = true
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
+lzfse_rust = "0.2.1"
+sha2.workspace = true
+unicode-normalization = "0.1"

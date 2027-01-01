@@ -20,13 +20,31 @@ mod btree;
 mod bytes;
 mod checksum;
 mod container;
+mod decmpfs;
 mod error;
+mod fsrec;
 mod fstree;
 mod image;
+mod lzbitmap;
+mod lzvn;
+// The write path is built in stages; its pieces are not wired to a public API yet.
+mod node;
 mod object;
 mod omap;
+mod snapshot;
+mod source;
+mod spaceman;
+mod stage;
+mod tree;
 mod volume;
+mod writer;
 
 pub use checksum::{fletcher64, seal_object, verify_object};
 pub use error::{ApfsError, Result};
-pub use image::{ApfsImage, Extent, FileMap};
+pub use image::{
+    ApfsImage, DirEntry, Extent, FileKind, FileMap, SealReport, Stat, VolumeInfo, VolumeRole,
+    rename_root_snapshot,
+};
+pub use snapshot::{DISABLED_PREFIX, NodeShape, ROOT_SNAPSHOT_PREFIX, Renamed, Snapshot};
+pub use source::{ReadAt, WriteAt};
+pub use writer::ApfsWriter;

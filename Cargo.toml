@@ -4,11 +4,12 @@ members = ["apple-codesign-quick", "macho"]
 #members = ["airdrop", "cloudkit", "pcs", "apple-certificates", "adi", "adid-xpc", "sharing", "android-coreadi", "aps", "grandslam", "apple-codesign-quick", "elf-loader", "fairplay", "firmware-catalog", "icloud", "contacts-data", "ids", "ios-catalog", "ipa", "kcjoining", "kernel-collection", "kernelcache-unlink", "kernelcache-mix", "itunes", "library-coreadi", "macho", "macos-catalog", "octagon", "plist-macros", "provisioning", "remote-zip", "restore", "apfs-patch", "restore-seal-patch", "transparency-log", "xcode"]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.2.1"
 repository = "https://tangled.org/dadoum.zone/apple-crates"
 
 [workspace.dependencies]
 adi = { path = "adi" }
+aea = { path = "aea" }
 apple-certificates = { path = "apple-certificates" }
 apple-codesign-quick = { path = "apple-codesign-quick" }
 airdrop = { path = "airdrop" }
@@ -17,10 +18,12 @@ android-coreadi = { path = "android-coreadi" }
 aps = { path = "aps" }
 elf-loader = { path = "elf-loader" }
 firmware-catalog = { path = "firmware-catalog" }
+firmware-patch = { path = "firmware-patch" }
 grandslam = { path = "grandslam" }
 icloud = { path = "icloud" }
 contacts-data = { path = "contacts-data" }
 cloudkit = { path = "cloudkit" }
+dyld-cache = { path = "dyld-cache" }
 pcs = { path = "pcs" }
 ids = { path = "ids" }
 ios-catalog = { path = "ios-catalog" }
@@ -56,6 +59,3 @@ hmac = "0.13.0"
 pbkdf2 = "0.13.0"
 sha1 = "0.11.0"
 sha2 = "0.11.0"
-
-[patch."https://github.com/zed-industries/zed.git"]
-gpui = { git = "https://github.com/gpui-ce/gpui-ce" }

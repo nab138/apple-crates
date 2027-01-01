@@ -3,7 +3,8 @@ use grandslam::device::{Device, OperatingSystemInfo};
 use grandslam::http_session::AnisetteHTTPSession;
 use grandslam::url_bag::IDMSEnvironment;
 use grandslam::{
-    AccountHTTPSession, AccountIdentifier, Authentication, LoginCredential, authenticate,
+    AccountHTTPSession, AccountIdentifier, Authentication, LoginCredential, LoginPurpose,
+    authenticate,
 };
 use std::env;
 use xcode::v1::{BundleIDInclude, ListBundleIDsRequest, ListCertificatesRequest};
@@ -37,7 +38,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         IDMSEnvironment::Production.bag_url_v1(),
         &AccountIdentifier::AppleID(apple_id),
         LoginCredential::Password(&password),
-        None,
+        LoginPurpose::SIGN_IN,
     )
     .await?;
     let server_provided_data = match authentication {

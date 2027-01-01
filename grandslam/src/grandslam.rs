@@ -62,6 +62,8 @@ pub enum AuthError {
     Anisette(#[from] ADIError),
     #[error("Network error: {0}")]
     Network(#[from] reqwest::Error),
+    #[error(transparent)]
+    ServiceUnavailable(#[from] crate::http_session::ServiceUnavailable),
     #[error("Invalid URL bag: {0}")]
     URLBag(#[from] URLBagError),
     // vvv Internal errors vvv
@@ -79,14 +81,11 @@ pub enum AuthError {
 
 pub type AuthResult = Result<AuthOutcome, AuthError>;
 
-pub fn build_client_provided_data(http_session: &AnisetteHTTPSession<'_>) -> ADIResult<Dictionary> {
+/// The data every request to GrandSlam carries about this device: Anisette's one-time password
+/// and machine ID, the routing info, and the device's identifier.
+fn device_data(http_session: &AnisetteHTTPSession<'_>) -> ADIResult<Dictionary> {
     let adi_proxy = http_session.adi_proxy;
     let device = http_session.device();
-    let application_information = http_session.application_information();
-
-    let client_time = Local::now()
-        .to_utc()
-        .to_rfc3339_opts(SecondsFormat::Secs, true);
 
     let routing_info = adi_proxy.get_idms_routing(GRANDSLAM_DS_ID)?;
 
@@ -99,16 +98,29 @@ pub fn build_client_provided_data(http_session: &AnisetteHTTPSession<'_>) -> ADI
         (mid, otp)
     };
 
-    let client_provided_data = dict! {
-        "X-Apple-I-Client-Time": client_time,
-        "X-Apple-I-TimeZone": device.locale.time_zone.clone(),
-        "X-Apple-Locale": device.locale.language.clone(),
-
+    Ok(dict! {
         "X-Apple-I-MD": otp,
         "X-Apple-I-MD-M": mid,
         "X-Apple-I-MD-RINFO": routing_info.to_string(),
 
         "X-Mme-Device-Id": device.uuid.clone(),
+    })
+}
+
+/// The `cpd` of a first sign-in: what the client says about itself, its device and its locale.
+pub fn build_client_provided_data(http_session: &AnisetteHTTPSession<'_>) -> ADIResult<Dictionary> {
+    let device = http_session.device();
+    let application_information = http_session.application_information();
+
+    let client_time = Local::now()
+        .to_utc()
+        .to_rfc3339_opts(SecondsFormat::Secs, true);
+
+    let mut client_provided_data = device_data(http_session)?;
+    for (key, value) in dict! {
+        "X-Apple-I-Client-Time": client_time,
+        "X-Apple-I-TimeZone": device.locale.time_zone.clone(),
+        "X-Apple-Locale": device.locale.language.clone(),
 
         "capp": application_information.bundle_name,
         "icscrec": true,
@@ -116,7 +128,26 @@ pub fn build_client_provided_data(http_session: &AnisetteHTTPSession<'_>) -> ADI
         "pbe": false,
         "prkgen": true,
         "svct": "iCloud",
-    };
+    } {
+        client_provided_data.insert(key, value);
+    }
+
+    Ok(client_provided_data)
+}
+
+/// The `cpd` of a re-authentication, as iCloud for Windows sends it when the user types the
+/// password of an account that is already signed in: the device data, the locale and the
+/// `X-Apple-I-ReAuth` mark, and nothing about signing in. No second factor is asked for, so none
+/// is offered.
+pub fn build_reauthentication_data(
+    http_session: &AnisetteHTTPSession<'_>,
+) -> ADIResult<Dictionary> {
+    let mut client_provided_data = device_data(http_session)?;
+    client_provided_data.insert(
+        "loc".into(),
+        http_session.device().locale.language.clone().into(),
+    );
+    client_provided_data.insert("X-Apple-I-ReAuth".into(), true.into());
 
     Ok(client_provided_data)
 }
@@ -135,9 +166,6 @@ pub fn build_client_provided_data_with_piggyback(
 enum StatusCode {
     Success,
     SecondaryActionRequired,
-    AnisetteReprovisionRequired,
-    AnisetteResyncRequired,
-    URLSwitchingRequired,
 }
 
 impl TryFrom<u64> for StatusCode {
@@ -147,11 +175,39 @@ impl TryFrom<u64> for StatusCode {
         match status_code {
             200 => Ok(StatusCode::Success),
             409 => Ok(StatusCode::SecondaryActionRequired),
-            433 => Ok(StatusCode::AnisetteReprovisionRequired),
-            434 => Ok(StatusCode::AnisetteResyncRequired),
-            435 => Ok(StatusCode::URLSwitchingRequired),
             _ => Err(()),
         }
+    }
+}
+
+fn parse_login_status(status: &Dictionary) -> Result<Option<AuthOutcome>, AuthError> {
+    let hsc = status.get("hsc").and_then(Value::as_unsigned_integer);
+    // I observed this pair on a CK completion: it asks for ADI sync, not new credentials.
+    match (hsc, status.get("ec").and_then(Value::as_signed_integer)) {
+        (Some(434), Some(-22421)) => {}
+        _ => parse_status(status)?,
+    }
+
+    match hsc {
+        Some(433) => Ok(Some(AuthOutcome::AnisetteReprovisionRequired)),
+        Some(434) => {
+            let sim = status
+                .get("X-Apple-I-MD-DATA")
+                .and_then(Value::as_string)
+                .and_then(|sim| BASE64_STANDARD.decode(sim).ok())
+                .filter(|sim| !sim.is_empty())
+                .ok_or_else(|| AuthError::Structure(status.clone()))?;
+            Ok(Some(AuthOutcome::AnisetteResyncRequired(sim)))
+        }
+        Some(435) => {
+            let idata = status
+                .get("X-Apple-I-Data")
+                .and_then(Value::as_string)
+                .filter(|idata| !idata.is_empty())
+                .ok_or_else(|| AuthError::Structure(status.clone()))?;
+            Ok(Some(AuthOutcome::URLSwitchingRequired(idata.to_string())))
+        }
+        _ => Ok(None),
     }
 }
 
@@ -219,39 +275,130 @@ pub enum LoginCredential<'lt> {
     },
 }
 
-/// Authenticate `account` with a password or a continuation token. With a `piggyback`, the
-/// server may offer a piggyback (PBCK) second factor as iCloud for Windows gets it, answered
-/// by `AuthOutcome::NativeSecondaryActionRequired`. Requests to repair the session come back
-/// as outcomes; `authenticate` handles them.
-pub async fn login(
+/// What a login is for. It decides what the client tells the server about itself, which is not
+/// the same for signing in and for proving the password again.
+#[derive(Clone, Copy)]
+pub enum LoginPurpose<'lt> {
+    /// A first sign-in on this device. With a `piggyback`, the server may offer a piggyback
+    /// (PBCK) second factor as iCloud for Windows gets it, answered by
+    /// `AuthOutcome::NativeSecondaryActionRequired`.
+    SignIn { piggyback: Option<&'lt Piggyback> },
+    /// The account is already signed in on this device and only its password is checked again
+    /// (`X-Apple-I-ReAuth`), as iCloud for Windows does when the user re-enters it. The server
+    /// asks for no second factor; if it does anyway, the outcome says so as for a sign-in.
+    ReAuth,
+}
+
+impl LoginPurpose<'_> {
+    /// A plain sign-in, which offers no piggyback.
+    pub const SIGN_IN: LoginPurpose<'static> = LoginPurpose::SignIn { piggyback: None };
+}
+
+/// The `cpd` for `credential` used for `purpose`.
+fn login_data(
     http_session: &AnisetteHTTPSession<'_>,
+    credential: &LoginCredential<'_>,
+    purpose: LoginPurpose<'_>,
+) -> ADIResult<Dictionary> {
+    let mut cpd = match purpose {
+        LoginPurpose::SignIn {
+            piggyback: Some(piggyback),
+        } => build_client_provided_data_with_piggyback(http_session, piggyback)?,
+        LoginPurpose::SignIn { piggyback: None } => build_client_provided_data(http_session)?,
+        LoginPurpose::ReAuth => build_reauthentication_data(http_session)?,
+    };
+    match credential {
+        LoginCredential::ContinuationToken { created_millis, .. } => {
+            cpd.insert("ckauth".into(), true.into());
+            if let Some(created_millis) = created_millis {
+                cpd.insert("ckcts".into(), (*created_millis).into());
+            }
+        }
+        LoginCredential::Password(_) => {
+            cpd.insert("bootstrap".into(), true.into());
+            cpd.insert("ckgen".into(), true.into());
+        }
+    }
+    Ok(cpd)
+}
+
+async fn send_srp_request(
+    mut request: reqwest::RequestBuilder,
+    auth_step: u8,
+) -> Result<Vec<u8>, AuthError> {
+    for attempt in 0..2 {
+        let response = request
+            .try_clone()
+            .expect("SRP requests contain a buffered plist body")
+            .send()
+            .await?;
+        if let Some(error) = crate::http_session::ServiceUnavailable::from_response(&response) {
+            return Err(error.into());
+        }
+        if attempt == 0 && response.status().as_u16() == 436 {
+            let bytes = response.bytes().await?;
+            let plist: Dictionary = plist::from_bytes(&bytes)
+                .map_err(|error| AuthError::Parsing { auth_step, error })?;
+            let txid = plist
+                .get("Response")
+                .and_then(Value::as_dictionary)
+                .and_then(|value| value.get("txid"))
+                .and_then(Value::as_string)
+                .filter(|txid| !txid.is_empty())
+                .ok_or_else(|| AuthError::Structure(plist.clone()))?;
+            request = request.header("X-Apple-I-Previous-PTXID", txid);
+        } else {
+            return Ok(response.error_for_status()?.bytes().await?.to_vec());
+        }
+    }
+    unreachable!("A second response always returns");
+}
+
+/// Authenticate `account` with a password or a continuation token, for `purpose`. Requests to
+/// repair the session come back as outcomes; `authenticate` handles them. The HTTP client is
+/// rebuilt for completion; later requests use that rebuilt client too.
+pub async fn login(
+    http_session: &mut AnisetteHTTPSession<'_>,
     account: &AccountIdentifier,
     credential: LoginCredential<'_>,
-    piggyback: Option<&Piggyback>,
+    purpose: LoginPurpose<'_>,
 ) -> AuthResult {
     let user = account.as_str();
     let gs_service_url = http_session.url_bag().url("gsService")?;
 
-    let cpd = {
-        let mut cpd = match piggyback {
-            Some(piggyback) => build_client_provided_data_with_piggyback(http_session, piggyback)?,
-            None => build_client_provided_data(http_session)?,
-        };
-
-        match credential {
-            LoginCredential::ContinuationToken { created_millis, .. } => {
-                cpd.insert("ckauth".into(), true.into());
-                if let Some(created_millis) = created_millis {
-                    cpd.insert("ckcts".into(), created_millis.into());
-                }
-            }
-            LoginCredential::Password(_) => {
-                cpd.insert("bootstrap".into(), true.into());
-                cpd.insert("ckgen".into(), true.into());
-            }
-        }
-
-        cpd
+    let cpd = login_data(http_session, &credential, purpose)?;
+    // Apple's SRP context supplies one Anisette snapshot to both the body and headers.
+    let request = http_session
+        .http_request_builder(Method::POST, gs_service_url)
+        .header("Content-Type", "text/x-xml-plist")
+        .header(
+            "X-Apple-I-MD",
+            cpd["X-Apple-I-MD"]
+                .as_string()
+                .expect("CPD contains a base64 OTP"),
+        )
+        .header(
+            "X-Apple-I-MD-M",
+            cpd["X-Apple-I-MD-M"]
+                .as_string()
+                .expect("CPD contains a base64 machine ID"),
+        )
+        .header(
+            "X-Apple-I-MD-RINFO",
+            cpd["X-Apple-I-MD-RINFO"]
+                .as_string()
+                .expect("CPD contains routing information"),
+        );
+    let request = if http_session
+        .adi_proxy
+        .is_machine_provisioned(adi::proxy::AMD_DS_ID)?
+    {
+        let (mid, otp) = http_session.adi_proxy.request_otp(adi::proxy::AMD_DS_ID)?;
+        request
+            .header("X-Apple-I-AMD", BASE64_STANDARD.encode(otp))
+            .header("X-Apple-I-AMD-M", BASE64_STANDARD.encode(mid))
+    } else {
+        request
     };
 
     // TODO: implement s4k, if some day someone needs that.
@@ -276,15 +423,14 @@ pub async fn login(
         }
     };
 
-    let response = http_session
-        .anisette_request_builder(Method::POST, gs_service_url)?
-        .header("Content-Type", "text/x-xml-plist")
-        .body(dict_to_body(request_plist))
-        .send()
-        .await?
-        .error_for_status()?
-        .bytes()
-        .await?;
+    let response = send_srp_request(
+        request
+            .try_clone()
+            .expect("The SRP request has no body yet")
+            .body(dict_to_body(request_plist)),
+        0,
+    )
+    .await?;
 
     let response_plist: Dictionary =
         plist::from_bytes(&response).map_err(|error| AuthError::Parsing {
@@ -302,7 +448,9 @@ pub async fn login(
         .and_then(Value::as_dictionary)
         .ok_or_else(|| AuthError::Structure(response_plist.clone()))?;
 
-    parse_status(status)?;
+    if let Some(outcome) = parse_login_status(status)? {
+        return Ok(outcome);
+    }
 
     let iteration_count = response_dict
         .get("i")
@@ -366,22 +514,18 @@ pub async fn login(
         }
     };
 
-    let response = http_session
-        .anisette_request_builder(Method::POST, gs_service_url)?
-        // HACK: On success, Apple apps pass the obtained data to the app,
-        // which will then initialize another HTTP client, with a new TLS session.
-        // Here, it would not create a new TLS session, and I don't want to force
-        // people to use a new HTTP session on success. So instead, I force the connection
-        // to be interrupted here. It is important because on some networks, the apptokens
-        // request fails if the TLS session is kept alive.
+    // I observed 503s when completion reused init's connection. Keep its SRP data and headers.
+    http_session
+        .http_session
+        .basic_http_session
+        .rebuild_client()?;
+    let (_, completion_request) = request
         .header("Connection", "close")
-        .header("Content-Type", "text/x-xml-plist")
         .body(dict_to_body(request_plist))
-        .send()
-        .await?
-        .error_for_status()?
-        .bytes()
-        .await?;
+        .build_split();
+    let request =
+        reqwest::RequestBuilder::from_parts(http_session.client().clone(), completion_request?);
+    let response = send_srp_request(request, 1).await?;
 
     let response_plist: Dictionary =
         plist::from_bytes(&response).map_err(|error| AuthError::Parsing {
@@ -401,7 +545,9 @@ pub async fn login(
         .and_then(Value::as_dictionary)
         .ok_or_else(|| AuthError::Structure(response_plist.clone()))?;
 
-    parse_status(status)?;
+    if let Some(outcome) = parse_login_status(status)? {
+        return Ok(outcome);
+    }
 
     let status_code: StatusCode = status
         .get("hsc")
@@ -442,29 +588,6 @@ pub async fn login(
             )),
             (None, None) => Err(AuthError::Structure(response_plist)),
         },
-        StatusCode::AnisetteReprovisionRequired => Ok(AuthOutcome::AnisetteReprovisionRequired),
-        StatusCode::AnisetteResyncRequired => {
-            let sim = status
-                .get("X-Apple-I-MD-DATA")
-                .and_then(Value::as_string)
-                .ok_or_else(|| AuthError::Structure(response_plist.clone()))?;
-
-            let sim = BASE64_STANDARD
-                .decode(sim)
-                .map_err(|_| AuthError::Structure(response_plist.clone()))?;
-
-            Ok(AuthOutcome::AnisetteResyncRequired(sim))
-        }
-        StatusCode::URLSwitchingRequired => {
-            let url_switching_data = status
-                .get("X-Apple-I-Data")
-                .and_then(Value::as_string)
-                .ok_or_else(|| AuthError::Structure(response_plist.clone()))?;
-
-            Ok(AuthOutcome::URLSwitchingRequired(
-                url_switching_data.to_string(),
-            ))
-        }
     }
 }
 
@@ -610,7 +733,7 @@ mod client_provided_data_tests {
             ..Default::default()
         };
         let basic_http_session =
-            BasicHTTPSession::new(reqwest::Client::builder(), device, AKD_BUNDLE_INFORMATION)
+            BasicHTTPSession::new(reqwest::Client::builder, device, AKD_BUNDLE_INFORMATION)
                 .unwrap();
         let session = AnisetteHTTPSession::new(
             HTTPSession::new(basic_http_session, URLBagV1::default().into()),
@@ -625,5 +748,176 @@ mod client_provided_data_tests {
         assert_eq!(text("X-Apple-I-TimeZone"), Some("Europe/Paris"));
         assert_eq!(text("X-Mme-Device-Id"), Some("UUID-1"));
         assert_eq!(text("capp"), Some("akd"));
+    }
+
+    fn session() -> AnisetteHTTPSession<'static> {
+        let device = Device {
+            uuid: "UUID-1".to_string(),
+            locale: Locale {
+                language: "fr_FR".to_string(),
+                time_zone: "Europe/Paris".to_string(),
+            },
+            ..Default::default()
+        };
+        let basic_http_session =
+            BasicHTTPSession::new(reqwest::Client::builder, device, AKD_BUNDLE_INFORMATION)
+                .unwrap();
+        AnisetteHTTPSession::new(
+            HTTPSession::new(basic_http_session, URLBagV1::default().into()),
+            &FixedADI,
+        )
+    }
+
+    #[test]
+    fn a_reauthentication_says_it_is_one_and_leaves_out_what_a_sign_in_says() {
+        let session = session();
+        let password = LoginCredential::Password("secret");
+
+        let sign_in = login_data(&session, &password, LoginPurpose::SIGN_IN).unwrap();
+        let reauth = login_data(&session, &password, LoginPurpose::ReAuth).unwrap();
+
+        // The re-authentication is marked, and a sign-in is not.
+        assert_eq!(reauth.get("X-Apple-I-ReAuth"), Some(&Value::Boolean(true)));
+        assert!(sign_in.get("X-Apple-I-ReAuth").is_none());
+        // It leaves out the sign-in's own data.
+        for key in [
+            "pbe",
+            "icscrec",
+            "svct",
+            "capp",
+            "prkgen",
+            "X-Apple-I-Client-Time",
+        ] {
+            assert!(reauth.get(key).is_none(), "{key}");
+            assert!(sign_in.get(key).is_some(), "{key}");
+        }
+        // Both name the device and ask for the password flow's keys.
+        for cpd in [&sign_in, &reauth] {
+            assert_eq!(
+                cpd.get("X-Mme-Device-Id").and_then(Value::as_string),
+                Some("UUID-1")
+            );
+            assert_eq!(
+                cpd.get("X-Apple-I-MD-RINFO").and_then(Value::as_string),
+                Some("7")
+            );
+            assert_eq!(cpd.get("bootstrap"), Some(&Value::Boolean(true)));
+            assert_eq!(cpd.get("ckgen"), Some(&Value::Boolean(true)));
+        }
+    }
+
+    #[test]
+    fn only_a_sign_in_can_offer_the_piggyback() {
+        let session = session();
+        let password = LoginCredential::Password("secret");
+        let piggyback = Piggyback {
+            push_token_b: vec![9; 32],
+        };
+
+        let offered = login_data(
+            &session,
+            &password,
+            LoginPurpose::SignIn {
+                piggyback: Some(&piggyback),
+            },
+        )
+        .unwrap();
+        let reauth = login_data(&session, &password, LoginPurpose::ReAuth).unwrap();
+
+        assert_eq!(offered.get("pbe"), Some(&Value::Boolean(true)));
+        assert!(offered.get("ptkn").is_some());
+        assert!(reauth.get("ptkn").is_none() && reauth.get("pbe").is_none());
+    }
+
+    #[test]
+    fn a_continuation_token_marks_the_request_whatever_the_purpose() {
+        let session = session();
+        let token = ContinuationToken("token".to_string());
+        let credential = LoginCredential::ContinuationToken {
+            token: &token,
+            created_millis: Some(1234),
+        };
+
+        let cpd = login_data(&session, &credential, LoginPurpose::SIGN_IN).unwrap();
+
+        assert_eq!(cpd.get("ckauth"), Some(&Value::Boolean(true)));
+        assert_eq!(
+            cpd.get("ckcts").and_then(Value::as_unsigned_integer),
+            Some(1234)
+        );
+        assert!(cpd.get("bootstrap").is_none());
+    }
+}
+
+#[cfg(test)]
+mod login_status_tests {
+    use super::*;
+
+    fn status(ec: i64, hsc: u64) -> Dictionary {
+        dict! { "ec": ec, "hsc": hsc, "X-Apple-I-MD-DATA": "c2lt" }
+    }
+
+    #[test]
+    fn the_observed_resync_pair_is_a_protocol_outcome() {
+        for ec in [-22421, 0] {
+            assert!(
+                matches!(parse_login_status(&status(ec, 434)), Ok(Some(AuthOutcome::AnisetteResyncRequired(sim))) if sim == b"sim")
+            );
+        }
+    }
+
+    #[test]
+    fn resync_requires_nonempty_base64_data() {
+        for value in [
+            None,
+            Some(Value::String(String::new())),
+            Some(Value::String("bad base64!".into())),
+            Some(Value::Data(vec![1])),
+        ] {
+            let mut status = status(-22421, 434);
+            status.remove("X-Apple-I-MD-DATA");
+            if let Some(value) = value {
+                status.insert("X-Apple-I-MD-DATA".into(), value);
+            }
+            assert!(matches!(
+                parse_login_status(&status),
+                Err(AuthError::Structure(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn credential_errors_and_unrecognized_error_pairs_remain_errors() {
+        for (ec, hsc) in [
+            (-22406, 200),
+            (-22407, 434),
+            (-22421, 200),
+            (-22421, 409),
+            (-99999, 434),
+        ] {
+            assert!(
+                matches!(parse_login_status(&status(ec,hsc)), Err(AuthError::Apple(error)) if error.code == ec)
+            );
+        }
+    }
+
+    #[test]
+    fn other_session_repairs_and_normal_statuses_keep_their_meaning() {
+        assert!(matches!(
+            parse_login_status(&status(0, 433)),
+            Ok(Some(AuthOutcome::AnisetteReprovisionRequired))
+        ));
+        let mut switching = status(0, 435);
+        assert!(matches!(
+            parse_login_status(&switching),
+            Err(AuthError::Structure(_))
+        ));
+        switching.insert("X-Apple-I-Data".into(), "opaque".into());
+        assert!(
+            matches!(parse_login_status(&switching), Ok(Some(AuthOutcome::URLSwitchingRequired(idata))) if idata == "opaque")
+        );
+        for hsc in [200, 409] {
+            assert!(matches!(parse_login_status(&status(0, hsc)), Ok(None)));
+        }
     }
 }

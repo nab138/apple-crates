@@ -1,4 +1,6 @@
-use apfs_patch::ApfsImage;
+use std::path::Path;
+
+use apfs_patch::{ApfsImage, ApfsWriter};
 
 use crate::codedir;
 use crate::error::{Result, SealError};
@@ -73,6 +75,37 @@ pub fn patch_image(image: &mut ApfsImage, path: &str) -> Result<SealOutcome> {
     for (offset, replacement) in &plan.edits {
         image.write_range(&map, *offset, replacement)?;
     }
+    Ok(SealOutcome {
+        old_cdhash: plan.old_cdhash,
+        new_cdhash: plan.new_cdhash,
+    })
+}
+
+/// Apply the seal patch to the `apfs_sealvolume` inside the APFS container starting `base` bytes
+/// into `image_path`.
+///
+/// Uncompressed files are edited in place by physical extent via [`patch_image`], leaving APFS
+/// metadata untouched. `decmpfs`-compressed files (such as on cloudOS 26.4) are decompressed,
+/// patched in memory, and written back as an uncompressed file via [`ApfsWriter`] into the
+/// container's free space, preserving permission bits and the container's size.
+pub fn patch_image_at(image_path: &Path, base: u64, path: &str) -> Result<SealOutcome> {
+    let mut image = ApfsImage::open_at(image_path, base)?;
+    let stat = image.stat(path)?;
+    if !stat.compressed {
+        return patch_image(&mut image, path);
+    }
+
+    let mut bytes = image.read_file(path)?;
+    let plan = plan_sealvolume_patch(&bytes)?;
+    for (offset, replacement) in &plan.edits {
+        let start = *offset as usize;
+        bytes[start..start + replacement.len()].copy_from_slice(replacement);
+    }
+    drop(image);
+
+    let mut writer = ApfsWriter::open(image_path, base, 0)?;
+    writer.create_file(path, &bytes, u32::from(stat.mode))?;
+    writer.commit()?;
     Ok(SealOutcome {
         old_cdhash: plan.old_cdhash,
         new_cdhash: plan.new_cdhash,

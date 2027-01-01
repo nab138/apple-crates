@@ -1,5 +1,5 @@
 use super::{
-    AccountIdentifier, AuthError, AuthOutcome, LoginCredential, Piggyback, ProvisioningError,
+    AccountIdentifier, AuthError, AuthOutcome, LoginCredential, LoginPurpose, ProvisioningError,
     ServerProvidedData, SyncError, URLSwitchingError, login, provision, sync_machine, url_switch,
 };
 use crate::http_session::AnisetteHTTPSession;
@@ -72,15 +72,16 @@ pub async fn authenticate(
     bag_lookup_url: &str,
     account: &AccountIdentifier,
     credential: LoginCredential<'_>,
-    piggyback: Option<&Piggyback>,
+    purpose: LoginPurpose<'_>,
 ) -> Result<Authentication, AuthenticateError> {
-    for _ in 0..MAX_ATTEMPTS {
+    for attempt in 0..MAX_ATTEMPTS {
         if !session.adi_proxy.is_machine_provisioned(GRANDSLAM_DS_ID)? {
             provision(session).await?;
         }
 
-        match next_step(login(session, account, credential, piggyback).await?) {
+        match next_step(login(session, account, credential, purpose).await?) {
             Next::Finished(authentication) => return Ok(authentication),
+            _ if attempt + 1 == MAX_ATTEMPTS => return Err(AuthenticateError::TooManyAttempts),
             Next::Reprovision => {
                 session.adi_proxy.erase_provisioning(GRANDSLAM_DS_ID)?;
                 provision(session).await?;

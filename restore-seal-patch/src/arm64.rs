@@ -60,8 +60,9 @@ pub(crate) fn add_imm(word: u32) -> Option<AddImm> {
 }
 
 pub(crate) fn pair_mem(word: u32) -> Option<PairMem> {
-    // opc=10 (64-bit), bits[29:27]=101, V(bit26)=0 covers LDP/STP in all three index modes.
-    if word & 0xFC00_0000 != 0xA800_0000 {
+    // opc=10 (64-bit GP when V=0, 128-bit SIMD Q when V=1), bits[29:27]=101, bit[25]=0,
+    // bits[24:23] in {01, 10, 11} (post-index, signed offset, pre-index; excludes LDNP/STNP).
+    if word & 0xFA00_0000 != 0xA800_0000 || (word >> 23) & 0x3 == 0 {
         return None;
     }
     Some(PairMem {
@@ -108,6 +109,14 @@ mod tests {
         let decoded = pair_mem(stp).unwrap();
         assert!(!decoded.is_load);
         assert_eq!(decoded.base, 20);
+
+        let ldp_q = pair_mem(0xAD40_0100).unwrap(); // ldp q, q, [x8]
+        assert!(ldp_q.is_load);
+        assert_eq!(ldp_q.base, 8);
+
+        let stp_q = pair_mem(0xAD00_0280).unwrap(); // stp q, q, [x20]
+        assert!(!stp_q.is_load);
+        assert_eq!(stp_q.base, 20);
     }
 
     #[test]
@@ -115,5 +124,6 @@ mod tests {
         assert!(adrp(0xD503_201F, 0).is_none()); // nop
         assert!(add_imm(0xD503_201F).is_none());
         assert!(pair_mem(0xD503_201F).is_none());
+        assert!(pair_mem(0xA840_0100).is_none()); // ldnp
     }
 }

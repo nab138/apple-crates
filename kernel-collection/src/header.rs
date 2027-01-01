@@ -20,6 +20,8 @@ const LINKEDIT_DATA_COMMAND_LEN: u64 = 16;
 const SEGMENT_COMMAND_LEN: u64 = 72;
 const SECTION_LEN: u64 = 80;
 const FILESET_ENTRY_COMMAND_LEN: u64 = 32;
+/// `arm_thread_state64_t.__x[16]`, which macOS 27's builder sets to the kernel's `__TEXT_EXEC`.
+const ARM64_X16_REGISTER: usize = 16;
 /// `arm_thread_state64_t.__pc`, in 64-bit registers after the 16 byte command header.
 const ARM64_PC_REGISTER: usize = 32;
 
@@ -93,13 +95,19 @@ fn put_name(buffer: &mut Buffer, offset: usize, name: &str) {
     buffer.bytes[offset..offset + name.len()].copy_from_slice(name.as_bytes());
 }
 
+/// The kernel's `LC_UNIXTHREAD` command and whether `x16` records `__TEXT_EXEC`.
+pub struct Thread<'lt> {
+    pub data: &'lt [u8],
+    pub set_x16: bool,
+}
+
 /// `generateCacheHeader`: the Mach-O header and its load commands.
 pub fn write_header(
     buffer: &mut Buffer,
     images: &[Image],
     regions: &mut Regions,
     layout: &HeaderLayout,
-    thread: Option<&[u8]>,
+    thread: Option<Thread<'_>>,
     cpu_subtype: i32,
     platform: u32,
 ) -> Result<()> {
@@ -130,7 +138,7 @@ pub fn write_header(
 
     if let Some(thread) = thread {
         let offset = build_version + BUILD_VERSION_COMMAND_LEN as usize;
-        buffer.bytes[offset..offset + thread.len()].copy_from_slice(thread);
+        buffer.bytes[offset..offset + thread.data.len()].copy_from_slice(thread.data);
         // The entry point moves with the segment that holds it.
         let kernel = images
             .iter()
@@ -150,6 +158,19 @@ pub fn write_header(
         {
             let slide = location.vm_address.wrapping_sub(segment.info.vm_address);
             buffer.set_u64(pc_offset, start.wrapping_add(slide));
+        }
+        if thread.set_x16
+            && let Some(text_exec) = kernel
+                .segments
+                .iter()
+                .zip(&kernel.locations)
+                .find(|(segment, _)| segment.info.name == "__TEXT_EXEC")
+                .map(|(_, location)| location.vm_address)
+        {
+            let x16_offset = offset + 16 + 8 * ARM64_X16_REGISTER;
+            if x16_offset + 8 <= offset + thread.data.len() {
+                buffer.set_u64(x16_offset, text_exec);
+            }
         }
     }
 

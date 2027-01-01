@@ -3,11 +3,13 @@
 //! An interrupted download carries on from where it stopped (it is kept as `<name>.part`), and
 //! the file only gets its name once its size and SHA-1 are what Apple's catalog says.
 
+use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
 use sha2::Sha256;
 use std::fs::OpenOptions;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
 use thiserror::Error;
 
 /// What the finished file has to be.
@@ -96,7 +98,11 @@ pub async fn download(
     expected: &Expected,
     mut progress: impl FnMut(Progress),
 ) -> Result<(), DownloadError> {
+    if is_verified(destination, expected) {
+        return Ok(());
+    }
     if destination.is_file() && is_expected(destination, expected) {
+        write_verified(destination, expected);
         return Ok(());
     }
     let part = part_path(destination);
@@ -184,7 +190,89 @@ fn finish(part: &Path, destination: &Path, expected: &Expected) -> Result<(), Do
     std::fs::rename(part, destination).map_err(|source| DownloadError::Io {
         path: destination.to_path_buf(),
         source,
-    })
+    })?;
+    write_verified(destination, expected);
+    Ok(())
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct VerifiedRecord {
+    size: u64,
+    mtime_secs: u64,
+    mtime_nanos: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sha1: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sha256: Option<String>,
+}
+
+fn verified_path(destination: &Path) -> PathBuf {
+    let mut name = destination.as_os_str().to_os_string();
+    name.push(".verified");
+    PathBuf::from(name)
+}
+
+fn file_stamp(path: &Path) -> Option<(u64, u64, u32)> {
+    let metadata = std::fs::metadata(path).ok()?;
+    let modified = metadata.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
+    Some((metadata.len(), modified.as_secs(), modified.subsec_nanos()))
+}
+
+fn read_verified(path: &Path) -> Option<VerifiedRecord> {
+    plist::from_file(verified_path(path)).ok()
+}
+
+fn write_verified(path: &Path, expected: &Expected) {
+    let Some((size, mtime_secs, mtime_nanos)) = file_stamp(path) else {
+        return;
+    };
+    let previous = read_verified(path).filter(|record| {
+        record.size == size && record.mtime_secs == mtime_secs && record.mtime_nanos == mtime_nanos
+    });
+    let record = VerifiedRecord {
+        size,
+        mtime_secs,
+        mtime_nanos,
+        sha1: expected
+            .sha1
+            .clone()
+            .or_else(|| previous.as_ref().and_then(|record| record.sha1.clone())),
+        sha256: expected
+            .sha256
+            .clone()
+            .or_else(|| previous.and_then(|record| record.sha256)),
+    };
+    let sidecar = verified_path(path);
+    let mut temp = sidecar.as_os_str().to_os_string();
+    temp.push(".tmp");
+    let temp = PathBuf::from(temp);
+    if plist::to_file_xml(&temp, &record).is_ok() && std::fs::rename(&temp, &sidecar).is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+}
+
+/// Whether `path` has a matching `.verified` sidecar for its current size, mtime, and every
+/// expectation in `expected` (which must carry at least one constraint).
+pub fn is_verified(path: &Path, expected: &Expected) -> bool {
+    if expected.size.is_none() && expected.sha1.is_none() && expected.sha256.is_none() {
+        return false;
+    }
+    let Some(stamp) = file_stamp(path) else {
+        return false;
+    };
+    let Some(record) = read_verified(path) else {
+        return false;
+    };
+    if stamp != (record.size, record.mtime_secs, record.mtime_nanos) {
+        return false;
+    }
+    let matches_digest = |want: &Option<String>, have: &Option<String>| {
+        want.as_deref()
+            .is_none_or(|w| have.as_deref().is_some_and(|h| h.eq_ignore_ascii_case(w)))
+    };
+    expected.size.is_none_or(|size| size == record.size)
+        && matches_digest(&expected.sha1, &record.sha1)
+        && matches_digest(&expected.sha256, &record.sha256)
 }
 
 fn part_path(destination: &Path) -> PathBuf {
@@ -204,14 +292,14 @@ fn verify(path: &Path, expected: &Expected) -> Result<(), DownloadError> {
         source,
     };
     let actual = std::fs::metadata(path).map_err(io)?.len();
-    if let Some(size) = expected.size {
-        if actual != size {
-            return Err(DownloadError::Size {
-                path: path.to_path_buf(),
-                actual,
-                expected: size,
-            });
-        }
+    if let Some(size) = expected.size
+        && actual != size
+    {
+        return Err(DownloadError::Size {
+            path: path.to_path_buf(),
+            actual,
+            expected: size,
+        });
     }
     if let Some(sha1) = &expected.sha1 {
         let digest = sha1_of(path).map_err(io)?;
@@ -510,5 +598,55 @@ mod tests {
             Err(DownloadError::Size { expected: 5, .. })
         ));
         assert!(!destination.exists() && !part_path(&destination).exists());
+    }
+
+    #[tokio::test]
+    async fn verified_sidecar_caches_and_invalidates_on_change() {
+        let directory = tempfile::tempdir().unwrap();
+        let destination = directory.path().join("image.ipsw");
+        let content = content();
+        let digest = sha256_of(
+            &tokio::task::spawn_blocking({
+                let path = directory.path().join("seed");
+                std::fs::write(&path, &content).unwrap();
+                move || path
+            })
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        let server = serve(content.clone(), false);
+        let expected = Expected {
+            size: Some(content.len() as u64),
+            sha1: None,
+            sha256: Some(digest.clone()),
+        };
+
+        assert!(!is_verified(&destination, &expected));
+        download(&client(), &server.url, &destination, &expected, |_| {})
+            .await
+            .unwrap();
+        assert!(verified_path(&destination).is_file());
+        assert!(is_verified(&destination, &expected));
+        assert!(is_verified(
+            &destination,
+            &Expected {
+                size: None,
+                sha1: None,
+                sha256: Some(digest.to_uppercase()),
+            }
+        ));
+        // A different expected digest returns false.
+        assert!(!is_verified(
+            &destination,
+            &Expected {
+                size: None,
+                sha1: None,
+                sha256: Some("0".repeat(64)),
+            }
+        ));
+        // Overwriting the file with different length invalidates the sidecar.
+        std::fs::write(&destination, b"mutated").unwrap();
+        assert!(!is_verified(&destination, &expected));
     }
 }

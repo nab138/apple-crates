@@ -22,7 +22,7 @@ const CODE_RESOURCES_FILE: &str = "CodeResources";
 const PROVISIONING_PROFILE_FILE: &str = "embedded.mobileprovision";
 
 // Wherever they are (Frameworks/, PlugIns/, Watch/, AppClips/, Extensions/...), these get their own signature.
-const NESTED_BUNDLE_EXTENSIONS: [&str; 3] = ["app", "appex", "framework"];
+const NESTED_BUNDLE_EXTENSIONS: [&str; 4] = ["app", "appex", "framework", "xctest"];
 // Real apps nest about four deep (app, Watch app, extension, framework); a crafted IPA shouldn't
 // get to recurse until the stack runs out.
 const MAX_NESTING_DEPTH: usize = 16;
@@ -171,7 +171,7 @@ impl Signing<'_> {
     }
 }
 
-/// An app, extension or framework bundle with code. Its nested bundles and executable are read on first
+/// An app, extension, test or framework bundle with code. Its nested bundles and executable are read on first
 /// use and kept, so edits made through them are what gets signed.
 pub struct Bundle {
     path: PathBuf,
@@ -597,6 +597,12 @@ pub(crate) mod tests {
                 "com.example.Shared",
                 "Shared",
             ),
+            (
+                "PlugIns/Runner.xctest/Frameworks/RunnerLib.framework",
+                "com.example.RunnerLib",
+                "RunnerLib",
+            ),
+            ("PlugIns/Runner.xctest", "com.example.app.Runner", "Runner"),
             ("PlugIns/Widget.appex", "com.example.app.Widget", "Widget"),
             (
                 "Watch/Watch.app/PlugIns/Watch Extension.appex/Frameworks/WatchKit.framework",
@@ -762,6 +768,11 @@ pub(crate) mod tests {
         let root = test_dir("bundle-signer");
         write_bundle(&root, "com.example.app", Some("App"));
         write_bundle(
+            &root.join("PlugIns/Runner.xctest"),
+            "com.example.app.Runner",
+            Some("Runner"),
+        );
+        write_bundle(
             &root.join("PlugIns/Widget.appex"),
             "com.example.app.Widget",
             Some("Widget"),
@@ -779,7 +790,14 @@ pub(crate) mod tests {
             .iter()
             .map(|nested| nested.identifier().to_string())
             .collect();
-        assert_eq!(identifiers, ["com.example.Kit", "com.example.app.Widget"]);
+        assert_eq!(
+            identifiers,
+            [
+                "com.example.Kit",
+                "com.example.app.Runner",
+                "com.example.app.Widget",
+            ]
+        );
         // An edit to the parsed executable is what gets signed.
         let tweak = macho::Dependency {
             kind: macho::DependencyKind::Weak,
@@ -805,6 +823,13 @@ pub(crate) mod tests {
                     },
                 ),
                 (
+                    PathBuf::from("PlugIns/Runner.xctest"),
+                    BundleInputs {
+                        entitlements: entitlements("com.example.app.Runner"),
+                        profile: None,
+                    },
+                ),
+                (
                     PathBuf::from("PlugIns/Widget.appex"),
                     BundleInputs {
                         entitlements: entitlements("com.example.app.Widget"),
@@ -820,6 +845,10 @@ pub(crate) mod tests {
         assert_eq!(
             read(root.join("App")),
             Some(entitlements("com.example.app"))
+        );
+        assert_eq!(
+            read(root.join("PlugIns/Runner.xctest/Runner")),
+            Some(entitlements("com.example.app.Runner"))
         );
         assert_eq!(
             read(root.join("PlugIns/Widget.appex/Widget")),

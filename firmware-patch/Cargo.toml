@@ -1,0 +1,26 @@
+[package]
+name = "firmware-patch"
+license = "MPL-2.0"
+version.workspace = true
+description = "Patch an iPhone-virtualisation boot chain and kernelcache the way vphone-cli does, recording each patch as vphone-cli's PatchRecord"
+edition = "2024"
+repository.workspace = true
+
+[dependencies]
+# The restore-ramdisk and restore-trust-cache seal patches reuse the offline iOS 27 seal, which
+# apple-crates already implements without a mount; apfs-patch reads the ramdisk's APFS container.
+apfs-patch.workspace = true
+base64 = "0.22"
+# Only the AArch64 backend: vphone-cli disassembles nothing else.
+capstone = { version = "0.14", default-features = false, features = ["full", "std", "arch_arm64"] }
+log = "0.4"
+restore-seal-patch.workspace = true
+lzfse_rust = "0.2"
+macho.workspace = true
+memchr = "2"
+plist.workspace = true
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha1.workspace = true
+sha2.workspace = true
+thiserror.workspace = true

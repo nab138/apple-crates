@@ -8,6 +8,9 @@ const VRESETUP: &str = "https://security.apple.com/documentation/private-cloud-c
 pub struct Licence {
     pub title: String,
     pub url: String,
+    /// Whether `url` is a licence agreement to accept (an Apple SLA), or only documentation Apple
+    /// links to (the Private Cloud Compute research page has no licence text at an address).
+    pub agreement: bool,
 }
 
 /// The Software License Agreement of an Apple system software release. Apple publishes one per
@@ -48,18 +51,20 @@ pub fn os_licence(product_type: &str, version: &str) -> Licence {
     };
     Licence {
         title,
+        agreement: true,
         url: url.map_or(INDEX.to_string(), |file| {
             format!("https://www.apple.com/legal/sla/docs/{file}")
         }),
     }
 }
 
-/// The terms of a cloudOS image. Apple publishes no licence text at an address: its documentation
-/// says the research environment is for research, and commercial use is not permitted.
+/// A cloudOS image's terms. Apple publishes no licence text at an address; `url` is its Private
+/// Cloud Compute research documentation, which `agreement: false` marks as a link, not a licence.
 pub fn cloud_os_licence() -> Licence {
     Licence {
-        title: "Private Cloud Compute research use (non-commercial)".to_string(),
+        title: "Private Cloud Compute research use".to_string(),
         url: VRESETUP.to_string(),
+        agreement: false,
     }
 }
 
@@ -126,7 +131,8 @@ mod tests {
     fn a_cloud_os_is_under_the_research_terms() {
         let licence = Kind::CloudOS.licence("iPhone17,3", "26.4");
         assert_eq!(licence.url, VRESETUP);
-        assert!(licence.title.contains("non-commercial"));
+        assert_eq!(licence.title, "Private Cloud Compute research use");
+        assert!(!licence.agreement);
     }
 
     #[test]
